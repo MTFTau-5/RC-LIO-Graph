@@ -13,6 +13,83 @@ rc-lio-graph is a ROS 2 Jazzy project for Livox MID-360 online mapping and map-b
 - **Detailed field experiment:** [docs/field45.md](docs/field45.md).
 - **Full Chinese documentation:** [README.zh-CN.md](README.zh-CN.md).
 
+## Deploy on a robot
+
+These steps cover a **MID-360 and an M-G365 with no wheel encoders**. A MID-360 alone can also run FAST-LIO2 and online mapping.
+
+### Build and connect the sensors
+
+On Ubuntu 24.04 x86_64 with ROS 2 Jazzy, install CMake, colcon, GTSAM 4.2 and the C++ dependencies in [Quick start](#quick-start). MuJoCo is optional for hardware deployment. Install Livox-SDK2 and the full `livox_ros_driver2` package. Set the host interface and sensor IP addresses in the driver's `MID360_config.json`. The commands assume the driver workspace is `~/ws_livox`. Substitute your installed path. See the [Livox driver build instructions](https://github.com/Livox-SDK/livox_ros_driver2#readme).
+
+Build from the repository root in **bash**. `ros2 pkg executables` should list `livox_ros_driver2_node`. The bundled offline interface package has the same package name and provides message definitions only. Source the full driver before building the frontend.
+
+```bash
+source /opt/ros/jazzy/setup.bash
+source ~/ws_livox/install/setup.bash
+ros2 pkg executables livox_ros_driver2
+bash tools/build_frontend.sh
+source build/frontend/install/setup.bash
+cmake -S . -B build -DWITH_ROS2=ON -DWITH_RESTRICTED_DESCRIPTORS=ON \
+  -DPython3_EXECUTABLE=/usr/bin/python3 -DCMAKE_BUILD_TYPE=Release \
+  -DCMAKE_INSTALL_PREFIX="$PWD/build/install"
+cmake --build build -j4
+cmake --install build
+```
+
+Start the MID-360 in a dedicated driver terminal. Install or adapt a separate G365 driver to publish `/mg365/imu`. Use the same `ROS_DOMAIN_ID` in all terminals.
+
+```bash
+source /opt/ros/jazzy/setup.bash
+source ~/ws_livox/install/setup.bash
+ros2 launch livox_ros_driver2 msg_MID360_launch.py
+```
+
+| Input topic | Hardware check |
+| --- | --- |
+| `/livox/lidar` | Use `livox_ros_driver2/msg/CustomMsg` with `timebase` and per-point `offset_time` for FAST-LIO2 deskewing. |
+| `/livox/imu` | Feed the built-in IMU's `sensor_msgs/msg/Imu` to FAST-LIO2 alongside the cloud. |
+| `/mg365/imu` | Publish `sensor_msgs/msg/Imu` with angular velocity in rad/s and specific force in m/s². A stationary, level vehicle should read about +9.81 m/s² along body Z after rotation. Keep gravity in the measurement and synchronize the acquisition timestamps of both devices. |
+| `/wheel_states` | Keep `use_wheels: false` until three real encoders are connected and their radii, geometry and lever arm are calibrated. |
+
+### Calibrate the mount and measurement uncertainty
+
+Set `lio_mount_rpy_deg` (built-in IMU to chassis rotation), `imu_to_body` (row-major G365 to chassis rotation matrix) and `lio_to_external_imu_m` (displacement from the built-in IMU to the G365, in chassis axes, metres) in [config/indoor.yaml](config/indoor.yaml). The simulated `[45.0, 0.0, 90.0]` depends on the mounting axes. A 45° upward tilt alone does not determine all three angles. Run `cmake --install build` after editing and restart localization.
+
+| Component | Hardware action |
+| --- | --- |
+| Simulated sensors and truth | Start the ROS launch below. Reserve `tools/drive.sh` for simulation, including synthesized scans, random return dropout, range perturbations, noise on both IMUs, fixed G365 offsets and synthetic wheel speeds. Feed live driver measurements to the robot. Leave `load_map` empty for first-time mapping and `map_from_odom_xyyaw_deg` unset when the starting pose on a saved map is unknown. |
+| IMU noise models | Keep process noise, bias random walks and preintegration covariance. The built-in IMU uses `acc_cov`, `gyr_cov`, `b_acc_cov` and `b_gyr_cov` in the [FAST-LIO2 configuration](config/mid360_indoor.yaml). G365 parameters are compiled into the [ESKF](src/filter.cpp) and [Local Opt](src/local_optimizer.cpp). The node does not import covariance from the IMU messages. Record stationary data from each device for calibration. |
+| Pose and graph weights | Keep LIO observation covariance, the marginal prior, ICP regularization, adaptive loop covariance and degeneracy checks. These control constraint strength. Inspect innovations and loop corrections on recorded straight runs, turns, ramps and revisits before tuning the weights. |
+
+### Start localization, check outputs and save the map
+
+Open a fresh **zsh** in the repository root. In bash, change all four setup script extensions to `.bash`.
+
+```zsh
+source /opt/ros/jazzy/setup.zsh
+source ~/ws_livox/install/setup.zsh
+source build/frontend/install/setup.zsh
+source build/install/share/rc_lixvo/local_setup.zsh
+ros2 launch rc_lixvo indoor.launch.py use_sim_time:=false \
+  external_imu:=true global_odom_source:=local_opt save_path:="$PWD/robot.map"
+```
+
+For a MID-360 alone, replace the two fusion arguments with `external_imu:=false global_odom_source:=eskf`. In this mode `/lixvo/odom` publishes FAST-LIO2 poses in chassis axes. With a G365, `/lixvo/odom` carries the ESKF output, `/lixvo/local_opt` the local optimized pose and `/lixvo/global` the global estimate.
+
+Start at rest. In another terminal with the same environment, run the checks individually and stop each `topic hz` with Ctrl+C. Check that each sensor topic has one hardware publisher and that FAST-LIO2 publishes `/Odometry` and `/cloud_registered_body`. After `Local ESKF initialized` appears, check the local pose, then drive slowly and record the session. Skip G365 and Local Opt topics for a MID-360-only run.
+
+```bash
+ros2 topic info /livox/lidar --verbose
+ros2 topic hz /livox/imu
+ros2 topic hz /mg365/imu
+ros2 topic hz /lixvo/local_opt
+ros2 topic echo /lixvo/frontend_health --once
+ros2 bag record /livox/lidar /livox/imu /mg365/imu /Odometry \
+  /lixvo/odom /lixvo/local_opt /lixvo/global /lixvo/frontend_health
+```
+
+After mapping, request a snapshot with `ros2 service call /lixvo/save std_srvs/srv/Trigger '{}'`. Wait for the node to print `saved` and the full path before shutdown. On the next launch, add `load_map:="$PWD/robot.map"` and choose a separate `save_path`. The published accuracy figures come from simulation. Use an independent reference trajectory to measure accuracy on the robot.
+
 ## Current repository structure
 
 ```text

@@ -12,6 +12,83 @@
 - **交接指南**：[handoff/README.md](handoff/README.md)。
 - **场地实验详情**：[docs/field45.md](docs/field45.md)。
 
+## 实车部署
+
+以下步骤适用于 **MID-360 + M-G365、暂时无码盘**。仅装 MID-360 的车辆也可以先验证 FAST-LIO2 和在线建图。
+
+### 构建与传感器接线
+
+在 Ubuntu 24.04 x86_64、ROS 2 Jazzy 上准备 CMake、colcon、GTSAM 4.2 和[快速开始](#快速开始)列出的 C++ 依赖。实车定位无需安装 MuJoCo。先安装 Livox-SDK2 和完整的 `livox_ros_driver2`，在驱动的 `MID360_config.json` 中填写主机网卡和雷达的实际 IP。下例假设驱动工作区为 `~/ws_livox`，请按实际路径替换。见 [Livox 官方驱动构建说明](https://github.com/Livox-SDK/livox_ros_driver2#readme)。
+
+在仓库根目录用 **bash** 构建。`ros2 pkg executables` 应列出 `livox_ros_driver2_node`。仓库自带的离线消息包与驱动同名，只提供消息定义。先加载完整驱动环境，再构建前端。
+
+```bash
+source /opt/ros/jazzy/setup.bash
+source ~/ws_livox/install/setup.bash
+ros2 pkg executables livox_ros_driver2
+bash tools/build_frontend.sh
+source build/frontend/install/setup.bash
+cmake -S . -B build -DWITH_ROS2=ON -DWITH_RESTRICTED_DESCRIPTORS=ON \
+  -DPython3_EXECUTABLE=/usr/bin/python3 -DCMAKE_BUILD_TYPE=Release \
+  -DCMAKE_INSTALL_PREFIX="$PWD/build/install"
+cmake --build build -j4
+cmake --install build
+```
+
+在独立的驱动终端启动真实 MID-360，再用 G365 自身的驱动发布 `/mg365/imu`。G365 驱动需单独安装或适配。各终端使用相同的 `ROS_DOMAIN_ID`。
+
+```bash
+source /opt/ros/jazzy/setup.bash
+source ~/ws_livox/install/setup.bash
+ros2 launch livox_ros_driver2 msg_MID360_launch.py
+```
+
+| 输入话题 | 实车验收条件 |
+| --- | --- |
+| `/livox/lidar` | 类型为 `livox_ros_driver2/msg/CustomMsg`，保留 `timebase` 和逐点 `offset_time`，供 FAST-LIO2 去畸变。 |
+| `/livox/imu` | 雷达内置 IMU 的 `sensor_msgs/msg/Imu`，与点云一起输入 FAST-LIO2。 |
+| `/mg365/imu` | 外置 IMU 的 `sensor_msgs/msg/Imu`，角速度为 rad/s，比力为 m/s²。水平静止时，转到车体坐标后的 Z 向应约为 +9.81 m/s²。保留重力分量，两台设备的采样时间戳应处于同一时间基准。 |
+| `/wheel_states` | 无码盘时保持 `use_wheels: false`。接入三只真实码盘后，再按实测轮径、轮系几何和杆臂配置。 |
+
+### 安装标定与噪声
+
+在 [config/indoor.yaml](config/indoor.yaml) 中填写 `lio_mount_rpy_deg`（内置 IMU 到车体的安装旋转）、`imu_to_body`（G365 到车体的行优先旋转矩阵）和 `lio_to_external_imu_m`（从内置 IMU 指向 G365 的位移，以车体轴表示，单位米）。仿真的 `[45.0, 0.0, 90.0]` 取决于安装轴定义，单凭“朝上 45°”无法确定三个角。修改后执行 `cmake --install build`，再重启定位节点。
+
+| 项目 | 实车处理 |
+| --- | --- |
+| 仿真传感器与真值 | 实车直接启动下方 ROS launch。`tools/drive.sh` 留给仿真使用，其中包含虚拟扫描、随机丢点、测距扰动、两颗 IMU 的人工噪声、G365 固定偏置和模拟轮速。实车使用驱动原始测量。首次建图留空 `load_map`，旧地图起点未知时也留空 `map_from_odom_xyyaw_deg`。 |
+| 两颗 IMU 的噪声 | 保留过程噪声、零偏随机游走及预积分协方差。内置 IMU 参数 `acc_cov`、`gyr_cov`、`b_acc_cov`、`b_gyr_cov` 在 [FAST-LIO2 配置](config/mid360_indoor.yaml)。G365 的参数分别写在 [ESKF](src/filter.cpp) 和 [Local Opt](src/local_optimizer.cpp) 中，当前节点不会自动采用 IMU 消息里的协方差。分别记录两颗 IMU 的静止数据用于标定。 |
+| 位姿和图因子权重 | 保留 LIO 观测协方差、边缘化先验、ICP 正则化、回环自适应协方差与退化检测。它们决定约束强度。用实车直行、转向、上下坡和重复经过同一区域的录包检查创新与回环修正，再调整权重。 |
+
+### 启动、验收与保存地图
+
+在仓库根目录新开 **zsh** 启动定位。bash 用户将四个环境脚本后缀换成 `.bash`。
+
+```zsh
+source /opt/ros/jazzy/setup.zsh
+source ~/ws_livox/install/setup.zsh
+source build/frontend/install/setup.zsh
+source build/install/share/rc_lixvo/local_setup.zsh
+ros2 launch rc_lixvo indoor.launch.py use_sim_time:=false \
+  external_imu:=true global_odom_source:=local_opt save_path:="$PWD/robot.map"
+```
+
+只有 MID-360 时，将上面的两个融合参数换成 `external_imu:=false global_odom_source:=eskf`。这时 `/lixvo/odom` 输出转换到车体轴的 FAST-LIO2 位姿。接入 G365 后，`/lixvo/odom` 输出 ESKF，`/lixvo/local_opt` 输出局部优化位姿，`/lixvo/global` 输出全局定位。
+
+保持车辆静止起步，在已加载相同环境的终端逐条检查，`topic hz` 用 Ctrl+C 结束。确认输入话题各有一个真实发布者，前端输出 `/Odometry` 和 `/cloud_registered_body`；看到 `Local ESKF initialized` 后检查局部位姿，再低速行驶并录包。只有 MID-360 时跳过 G365 和 Local Opt 话题。
+
+```bash
+ros2 topic info /livox/lidar --verbose
+ros2 topic hz /livox/imu
+ros2 topic hz /mg365/imu
+ros2 topic hz /lixvo/local_opt
+ros2 topic echo /lixvo/frontend_health --once
+ros2 bag record /livox/lidar /livox/imu /mg365/imu /Odometry \
+  /lixvo/odom /lixvo/local_opt /lixvo/global /lixvo/frontend_health
+```
+
+建图后用 `ros2 service call /lixvo/save std_srvs/srv/Trigger '{}'` 请求保存。等节点打印 `saved` 和完整路径后再关闭。下次启动时添加 `load_map:="$PWD/robot.map"`，并将 `save_path` 换成另一个文件。仓库中的精度数据来自仿真，实车精度需用独立参考轨迹验收。
+
 ## 当前项目结构
 
 ```text
