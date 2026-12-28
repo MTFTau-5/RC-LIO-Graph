@@ -6,6 +6,7 @@
 #include <gtsam/nonlinear/LinearContainerFactor.h>
 #include <gtsam/nonlinear/NonlinearFactorGraph.h>
 #include <gtsam/nonlinear/Values.h>
+#include <gtsam/nonlinear/Marginals.h>
 #include <gtsam/navigation/CombinedImuFactor.h>
 #include <gtsam/slam/PriorFactor.h>
 
@@ -31,13 +32,14 @@ gtsam::imuBias::ConstantBias toGtsam(const Vec &gyro, const Vec &accel) {
   return {accel, gyro};
 }
 
-gtsam::SharedNoiseModel robustPoseNoise(double position, double rotation) {
-  gtsam::Vector6 sigma;
-  sigma.head<3>().setConstant(rotation);
-  sigma.tail<3>().setConstant(position);
+gtsam::SharedNoiseModel robustPoseNoise(const Pose &lio, const Mat6 &noise) {
+  // GTSAM Pose3 local coordinates use [right rotation, local translation].
+  Mat6 j = Mat6::Zero();
+  j.topRightCorner<3, 3>() = Mat::Identity();
+  j.bottomLeftCorner<3, 3>() = lio.linear().transpose();
   return gtsam::noiseModel::Robust::Create(
       gtsam::noiseModel::mEstimator::Huber::Create(1.345),
-      gtsam::noiseModel::Diagonal::Sigmas(sigma));
+      gtsam::noiseModel::Gaussian::Covariance(j * noise * j.transpose()));
 }
 } // namespace
 
@@ -119,7 +121,7 @@ gtsam::NonlinearFactorGraph LocalOptimizer::buildGraph(size_t poseCount) const {
   for (size_t i = 0; i < poseCount; ++i) {
     const auto &state = frames[i];
     graph.emplace_shared<gtsam::PriorFactor<gtsam::Pose3>>(
-        poseKey(state.index), toGtsam(state.lio), robustPoseNoise(.05, .03));
+        poseKey(state.index), toGtsam(state.lio), robustPoseNoise(state.lio, state.noise));
     if (i + 1 == frames.size())
       break;
     const auto &next = frames[i + 1];
@@ -171,13 +173,24 @@ void LocalOptimizer::marginalize(const gtsam::Values &values, size_t expired) {
   frames.front().fromPrevious.reset();
 }
 
-std::optional<Pose> LocalOptimizer::update(Time t, const State &seed, const Pose &lio) {
-  if (!seed.pose.translation().allFinite() || !seed.v.allFinite() || !seed.bg.allFinite() ||
-      !seed.ba.allFinite() || !lio.translation().allFinite() ||
+std::optional<Pose> LocalOptimizer::update(Time t, const State &seed, const Pose &lio,
+                                          const Mat6 &noise, State *estimate) {
+  if (!noise.allFinite() || !noise.isApprox(noise.transpose()) || noise.llt().info() != Eigen::Success ||
+      t != seed.t || !seed.pose.matrix().allFinite() || !seed.v.allFinite() || !seed.bg.allFinite() ||
+      !seed.ba.allFinite() || !lio.matrix().allFinite() ||
       (!frames.empty() && t <= frames.back().t))
     return {};
 
-  Frame frame{t, nextIndex++, seed.pose, seed.v, seed.bg, seed.ba, lio, {}};
+  // Never bridge an expired integration start with the old Schur prior.
+  if (!frames.empty() && !sampleAt(frames.back().t)) {
+    frames.clear();
+    anchorPrior.resize(0);
+    marginalPrior.resize(0);
+    anchored = false;
+    nextIndex = 0;
+    return {};
+  }
+  Frame frame{t, nextIndex++, seed.pose, seed.v, seed.bg, seed.ba, lio, noise, {}};
   if (frames.empty()) {
     const auto sample = sampleAt(t);
     if (!sample)
@@ -233,6 +246,26 @@ std::optional<Pose> LocalOptimizer::update(Time t, const State &seed, const Pose
     state.accelBias = bias.accelerometer();
   }
 
+  if (estimate) {
+    const auto &f = frames.back();
+    const gtsam::KeyVector keys{poseKey(f.index), velocityKey(f.index), biasKey(f.index)};
+    const auto joint = gtsam::Marginals(graph, result).jointMarginalCovariance(keys);
+    // Pose3 [rotation, translation], velocity in odom, bias [accel, gyro].
+    // Access by key because joint marginals can reorder their variables.
+    const int offset[] = {0, 6, 9};
+    Eigen::MatrixXd covariance(15, 15);
+    for (int i = 0; i < 3; ++i)
+      for (int j = 0; j < 3; ++j) {
+        const auto block = joint.at(keys[i], keys[j]);
+        covariance.block(offset[i], offset[j], block.rows(), block.cols()) = block;
+      }
+    Eigen::MatrixXd jacobian = Eigen::MatrixXd::Zero(15, 15);
+    jacobian.block<3, 3>(0, 3) = f.pose.linear();
+    jacobian.block<3, 3>(3, 6) = jacobian.block<3, 3>(6, 0) = Mat::Identity();
+    jacobian.block<3, 3>(9, 12) = jacobian.block<3, 3>(12, 9) = Mat::Identity();
+    *estimate = State{t, f.pose, f.velocity, f.gyroBias, f.accelBias,
+                      jacobian * covariance * jacobian.transpose()};
+  }
   size_t expired = 0;
   while (expired + 1 < frames.size() && frames[expired].t < t - lag)
     ++expired;

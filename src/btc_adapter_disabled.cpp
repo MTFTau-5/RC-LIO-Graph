@@ -2,7 +2,9 @@
 #include <stdexcept>
 
 namespace lixvo {
-Features extract(const Submap &s, const Config &c) {
+Features extract(const Submap &s, const Config &c, size_t *strong) {
+  if (strong)
+    *strong = 0;
   if (!c.legacy)
     throw std::runtime_error(
         "BTC and Scan Context++ are disabled. Reconfigure with "

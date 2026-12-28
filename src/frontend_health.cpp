@@ -72,6 +72,12 @@ void FrontendHealth::observe(Time now, Time stamp, const Pose &lio,
   }
 }
 
+void FrontendHealth::timeout(Time now, const char *reason) {
+  state.good = 0;
+  state.level = Level::Lost;
+  state.reason = reason;
+  duration(now);
+}
 void FrontendHealth::poll(Time now) {
   state.age = std::max(0., double(now - lastArrival) / second);
   if (state.age >= (state.stamp ? 1. : 3.)) {

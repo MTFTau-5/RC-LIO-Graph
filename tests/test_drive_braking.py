@@ -47,3 +47,17 @@ if __name__ == '__main__':
     assert drive(robot, 3., -2., 150)    # Change heading under heavy braking.
     drive(robot, -3., 0., 160)
     assert robot.v < -1.
+
+    from localization import MotionGuard
+    guard = MotionGuard()
+    cmd = (1., .5, False)
+    assert guard.limit(cmd, now=0.) == (0., 0., True)
+    guard.update('TRACKING', True, True, 1., now=1.)
+    assert guard.limit(cmd, map_goal=True, now=1.1) == cmd
+    assert guard.limit(cmd, now=1.4) == (0., 0., True)
+    guard.update('DEGRADED', True, False, .25, now=2.)
+    assert guard.limit(cmd, now=2.) == (.25, .125, False)
+    assert guard.limit(cmd, map_goal=True, now=2.) == (0., 0., True)
+    assert guard.limit((1., 1., True), now=2.) == (0., 0., True)
+    guard.update('LOST', False, False, 0., now=3.)
+    assert guard.limit(cmd, now=3.) == (0., 0., True)

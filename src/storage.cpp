@@ -7,9 +7,10 @@
 #include <fstream>
 
 #include <boost/serialization/version.hpp>
-BOOST_CLASS_VERSION(lixvo::Config, 2)
+BOOST_CLASS_VERSION(lixvo::Config, 3)
 BOOST_CLASS_VERSION(lixvo::Features, 1)
 BOOST_CLASS_VERSION(lixvo::Edge, 1)
+BOOST_CLASS_VERSION(lixvo::WindowConfig, 1)
 namespace boost::serialization {
 template <class A> void serialize(A &a, lixvo::Vec &v, unsigned) {
   a &make_array(v.data(), 3);
@@ -54,8 +55,15 @@ template <class A> void serialize(A &a, Observation &o, unsigned) {
 template <class A> void serialize(A &a, Track &t, unsigned) {
   a & t.node & t.triangle & t.observations & t.quality;
 }
-template <class A> void serialize(A &a, WindowConfig &c, unsigned) {
+template <class A> void serialize(A &a, WindowConfig &c, unsigned version) {
   a & c.width & c.hop & c.gap & c.path & c.turn & c.voxel;
+  if (version >= 1)
+    a & c.range.maxRange & c.range.layered & c.range.breaks & c.range.voxelScale;
+  else if constexpr (A::is_loading::value) {
+    c.range = RangeConfig{};
+    c.range.maxRange = 13.;
+    c.range.layered = false;
+  }
 }
 template <class A> void serialize(A &a, Config &c, unsigned version) {
   a & c.keys & c.neighbors & c.triangles & c.candidates & c.capacity & c.roi & c.loops & c.keyDistance &
@@ -72,13 +80,18 @@ template <class A> void serialize(A &a, Config &c, unsigned version) {
     a & c.btcAdaptiveCorners & c.btcPostIcpInliers;
   else if constexpr (A::is_loading::value)
     c.btcAdaptiveCorners = c.btcPostIcpInliers = false;
+  if (version >= 3)
+    a & c.sparsePlaneSupport;
+  else if constexpr (A::is_loading::value)
+    c.sparsePlaneSupport = false;
 }
 template <class A> void serialize(A &a, Snapshot &s, unsigned) {
   a & s.version & s.windows & s.config & s.vocab & s.nodes & s.edges & s.stable;
 }
 constexpr char legacyMagic[] = "LIXVO1-body-r4z16";
-constexpr char magic[] = "LIXVO2-body-scBTC";
-static_assert(sizeof magic == sizeof legacyMagic);
+constexpr char previousMagic[] = "LIXVO2-body-scBTC";
+constexpr char magic[] = "LIXVO3-body-scBTC";
+static_assert(sizeof magic == sizeof legacyMagic && sizeof magic == sizeof previousMagic);
 void Snapshot::save(const std::string &path) const {
   if (nodes.empty())
     throw std::runtime_error("no map");
@@ -97,11 +110,14 @@ Snapshot Snapshot::load(const std::string &path) {
   std::ifstream in(path, std::ios::binary);
   char header[sizeof magic];
   if (!in.read(header, sizeof header) ||
-      (std::memcmp(header, magic, sizeof magic) && std::memcmp(header, legacyMagic, sizeof magic)))
+      (std::memcmp(header, magic, sizeof magic) && std::memcmp(header, previousMagic, sizeof magic) &&
+       std::memcmp(header, legacyMagic, sizeof magic)))
     throw std::runtime_error("invalid map or encoding version");
   Snapshot s;
   boost::archive::binary_iarchive archive(in);
   archive >> s;
+  // Validate window and sampling parameters before allowing live queries.
+  Windows validateWindows(s.windows);
   const auto &cfg = s.config.context;
   cfg.validate();
   for (auto &n : s.nodes) {

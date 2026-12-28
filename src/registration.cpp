@@ -120,7 +120,7 @@ int64_t key(const Vec &p) {
   return int64_t(std::floor(p.x() / cell)) * 10000000000LL + int64_t(std::floor(p.y() / cell)) * 100000 +
          int64_t(std::floor(p.z() / cell));
 }
-Grid planes(const Cloud &cloud) {
+Grid planes(const Cloud &cloud, bool sparseSupport = false) {
   Grid grid;
   for (auto &p : cloud) {
     auto &c = grid[key(p)];
@@ -128,11 +128,33 @@ Grid planes(const Cloud &cloud) {
     c.mean += p;
     c.sum += p * p.transpose();
   }
-  for (auto &[id, c] : grid) {
+  for (auto &[id, c] : grid)
     c.mean /= c.n;
-    if (c.n < 6)
+  for (auto &[id, c] : grid) {
+    int count = c.n;
+    Vec sum = c.n * c.mean;
+    Mat moment = c.sum;
+    if (count < 6 && sparseSupport) {
+      // A 0.28m layer provides fewer than six points in a 0.38m cell,
+      // even on a perfectly sampled wall. Fit a bounded neighborhood
+      // without relaxing the minimum count, planarity or ICP rank gates.
+      for (int i = -1; i <= 1; ++i)
+        for (int j = -1; j <= 1; ++j)
+          for (int k = -1; k <= 1; ++k) {
+            if (!i && !j && !k)
+              continue;
+            auto it = grid.find(id + 10000000000LL * i + 100000 * j + k);
+            if (it == grid.end() || (it->second.mean - c.mean).squaredNorm() > .65 * .65)
+              continue;
+            count += it->second.n;
+            sum += it->second.n * it->second.mean;
+            moment += it->second.sum;
+          }
+    }
+    if (count < 6)
       continue;
-    Eigen::SelfAdjointEigenSolver<Mat> ev(c.sum / c.n - c.mean * c.mean.transpose());
+    const Vec mean = sum / count;
+    Eigen::SelfAdjointEigenSolver<Mat> ev(moment / count - mean * mean.transpose());
     const auto &v = ev.eigenvalues();
     if (v[1] > .0006 && v[0] < .12 * v[1])
       c.normal = ev.eigenvectors().col(0);
@@ -314,11 +336,11 @@ CornerSupport btcCornerSupport(const Features &a, const Features &b, const Pose 
   return {int(pairs.size()), distributed};
 }
 
-GeometryHealth geometryHealth(const Submap &s) {
+GeometryHealth geometryHealth(const Submap &s, bool sparsePlaneSupport) {
   GeometryHealth result;
   result.stamp = s.end;
   Mat information = Mat::Zero();
-  for (const auto &[id, plane] : planes(s.cloud)) {
+  for (const auto &[id, plane] : planes(s.cloud, sparsePlaneSupport)) {
     if (plane.normal.isZero())
       continue;
     information.noalias() += plane.normal * plane.normal.transpose();
@@ -427,7 +449,7 @@ std::vector<Match> verifyCandidates(const Features &a, const Cloud &target, cons
     solutions.push_back({*initial, 0, 0});
   if (solutions.empty())
     return {};
-  auto grid = planes(target);
+  auto grid = planes(target, cfg.sparsePlaneSupport);
   auto sample = downsample(source, .14);
   std::optional<sc::Image> heights;
   if (!cfg.legacy)

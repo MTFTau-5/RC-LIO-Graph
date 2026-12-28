@@ -35,9 +35,16 @@ State propagate(State x, const Imu &prev, const Imu &m) {
     x.cov(k, k) += noise[k / 3] * noise[k / 3] * dt;
   return x;
 }
-void update(State &x, const Matrix &h, const Eigen::VectorXd &residual, const Matrix &noise) {
+double update(State &x, const Matrix &h, const Eigen::VectorXd &residual, Matrix noise,
+              double gate) {
   Matrix s = h * x.cov * h.transpose() + noise;
-  Matrix k = s.ldlt().solve(h * x.cov).transpose();
+  auto factor = s.ldlt();
+  const double nis = residual.dot(factor.solve(residual));
+  if (nis > gate) {
+    noise *= nis / gate;
+    factor.compute(h * x.cov * h.transpose() + noise);
+  }
+  Matrix k = factor.solve(h * x.cov).transpose();
   Eigen::VectorXd d = k * residual;
   x.pose.translation() += d.head<3>();
   x.v += d.segment<3>(3);
@@ -49,10 +56,41 @@ void update(State &x, const Matrix &h, const Eigen::VectorXd &residual, const Ma
   Matrix reset = Matrix::Identity(15, 15);
   reset.block<3, 3>(6, 6) -= 0.5 * skew(d.segment<3>(6));
   x.cov = reset * x.cov * reset.transpose();
+  return nis;
 }
 } // namespace
+std::optional<Mat6> measurementNoise(const Mat6 &ros, const Mat &mount, const Mat &body,
+                                     const Vec &lever) {
+  // ROS fixed axes [m,rad]. Reject missing, nonsymmetric and non-SPD reports.
+  if (!ros.allFinite() || !ros.isApprox(ros.transpose(), 1e-7) ||
+      ros.diagonal().minCoeff() < 1e-10 || ros.diagonal().head<3>().maxCoeff() > 100. ||
+      ros.diagonal().tail<3>().maxCoeff() > 10. || ros.llt().info() != Eigen::Success)
+    return {};
+  Mat6 j = Mat6::Zero();
+  j.topLeftCorner<3, 3>() = mount;
+  j.topRightCorner<3, 3>() = -skew(body * lever) * mount;
+  j.bottomRightCorner<3, 3>() = body.transpose() * mount;
+  return j * ros * j.transpose();
+}
+Mat6 poseCovariance(const State &x, const Mat &parent) {
+  Matrix h = Matrix::Zero(6, 15);
+  h.block<3, 3>(0, 0) = parent;
+  h.block<3, 3>(3, 6) = parent * x.pose.linear();
+  return h * x.cov * h.transpose();
+}
+Mat6 twistCovariance(const State &x) {
+  Matrix h = Matrix::Zero(6, 15);
+  h.block<3, 3>(0, 3) = x.pose.linear().transpose();
+  h.block<3, 3>(0, 6) = skew(x.pose.linear().transpose() * x.v);
+  h.block<3, 3>(3, 9) = -Mat::Identity();
+  Mat6 out = h * x.cov * h.transpose();
+  out.diagonal().tail<3>().array() += .01 * .01;
+  return out;
+}
 void Filter::start(Time t, const Pose &pose, Imu first) {
   history.clear();
+  lastLio.reset();
+  lastWheel.reset();
   first.t = t;
   State x;
   x.t = t;
@@ -78,6 +116,13 @@ std::optional<State> Filter::stateAt(Time t) const {
   const auto &prev = *(i - 1);
   return propagate(prev.x, prev.imu, interpolate(prev.imu, i->imu, t));
 }
+std::optional<Vec> Filter::angularVelocityAt(Time t) const {
+  const auto it = std::lower_bound(history.begin(), history.end(), t,
+                                   [](const Record &r, Time t) { return r.x.t < t; });
+  if (it == history.end() || it->x.t != t)
+    return {};
+  return it->imu.gyro - it->x.bg;
+}
 std::optional<Pose> Filter::at(Time t) const {
   auto state = stateAt(t);
   if (!state)
@@ -91,10 +136,13 @@ bool Filter::wheel(const Wheel &w) {
     return false;
   return correct(w.t, nullptr, &w);
 }
-bool Filter::correct(Time t, const Pose *pose, const Wheel *wheel) {
+bool Filter::correct(Time t, const Pose *pose, const Wheel *wheel, const Mat6 &noise) {
   if (history.empty() || t <= history.front().x.t || t > current().t)
     return false;
   if (pose) {
+    if (!pose->matrix().allFinite() || !noise.allFinite() || !noise.isApprox(noise.transpose()) ||
+        noise.llt().info() != Eigen::Success)
+      return false;
     const auto prior = stateAt(t);
     if (!prior)
       return false;
@@ -113,8 +161,10 @@ bool Filter::correct(Time t, const Pose *pose, const Wheel *wheel) {
   }
   if ((pose && it->lio) || (wheel && it->wheel))
     return false;
-  if (pose)
+  if (pose) {
     it->lio = *pose;
+    it->noise = noise;
+  }
   if (wheel)
     it->wheel = *wheel;
   // Replay later observations as well as all intervening IMU intervals.
@@ -122,18 +172,14 @@ bool Filter::correct(Time t, const Pose *pose, const Wheel *wheel) {
     auto &x = it->x;
     x = propagate((it - 1)->x, (it - 1)->imu, it->imu);
     if (it->lio) {
-      Matrix h = Matrix::Zero(6, 15), noise = Matrix::Identity(6, 6);
+      Matrix h = Matrix::Zero(6, 15);
       h.block<3, 3>(0, 0) = h.block<3, 3>(3, 6) = Mat::Identity();
-      noise.diagonal() << .0025, .0025, .0025, .0009, .0009, .0009;
       Eigen::AngleAxisd a(x.pose.linear().transpose() * it->lio->linear());
       Eigen::VectorXd d(6);
       d << it->lio->translation() - x.pose.translation(), a.axis() * a.angle();
-      const Eigen::VectorXd whitened =
-          noise.diagonal().cwiseSqrt().cwiseInverse().asDiagonal() * d;
-      const double normalizedError = whitened.squaredNorm();
-      if (normalizedError > 25)
-        noise.diagonal() *= normalizedError / 25;
-      update(x, h, d, noise);
+      const double nis = update(x, h, d, it->noise, 25.);
+      if (!lastLio || x.t >= lastLio->t)
+        lastLio = Innovation{x.t, nis, 6};
     }
     if (it->wheel) {
       auto &w = *it->wheel;
@@ -146,7 +192,28 @@ bool Filter::correct(Time t, const Pose *pose, const Wheel *wheel) {
       h.block<2, 3>(0, 9) = skew(w.offset).topRows<2>();
       h(2, 11) = -1;
       v.z() = omega.z();
-      update(x, w.geometry * h, w.speed - w.geometry * v, Mat::Identity() * w.sigma * w.sigma);
+      // Keep observable rows only. No inversion of a partial wheel geometry.
+      const Matrix model = w.geometry * h;
+      const Vec residual = w.speed - w.geometry * v;
+      const double variance = w.sigma * w.sigma;
+      const Matrix s = model * x.cov * model.transpose();
+      Matrix rows(3, 15);
+      Eigen::VectorXd values(3);
+      Innovation info{x.t};
+      for (int i = 0; i < 3; ++i) {
+        if (std::abs(residual[i]) > 2. || residual[i] * residual[i] > 25 * (s(i, i) + variance)) {
+          info.rejectedRows |= 1u << i;
+          continue;
+        }
+        rows.row(info.dimensions) = model.row(i);
+        values[info.dimensions++] = residual[i];
+      }
+      const int n = info.dimensions;
+      if (n)
+        info.nis = update(x, rows.topRows(n), values.head(n), Matrix::Identity(n, n) * variance,
+                          n == 3 ? 16.3 : n == 2 ? 13.8 : 10.8);
+      if (!lastWheel || x.t >= lastWheel->t)
+        lastWheel = info;
     }
   }
   return true;

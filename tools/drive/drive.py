@@ -4,7 +4,7 @@ from concurrent.futures import ThreadPoolExecutor
 from copy import copy
 import csv
 from datetime import datetime
-from math import asin, degrees
+from math import asin, degrees, isfinite
 import os
 from pathlib import Path
 import re
@@ -19,6 +19,7 @@ import glfw
 import mujoco as mj
 import numpy as np
 from plot_telemetry import plot_telemetry
+from localization import MotionGuard
 from map_frame import display_origin, odometry_prior, recording_start
 from robot import (Field, STARTS, BODY_TO_IMU, OFFSET, HEIGHT, GROUND, RISE, LANDING,
                    WHEEL_GEOMETRY, WHEEL_RADII, chassis)
@@ -47,18 +48,24 @@ def stop(procs, timeout=20):
 SWITCHES = {
     'local_icp_regularization': 'add a covariance floor to new local ICP factors',
     'btc_coarse_registration': 'retry failed loop registration with an independent BTC corner seed',
+    'btc_coarse_mapping': 'allow BTC corner-pair recovery while building a new map',
+    'btc_coarse_query': 'allow BTC corner-pair recovery with a loaded map',
     'btc_adaptive_corners': 'supplement sparse BTC windows using a gravity-aligned projection',
     'btc_post_icp_inliers': 'recount BTC matches after reciprocal ICP and use distributed support',
     'loop_adaptive_covariance': 'reduce XY and yaw weight for loops with weak BTC support',
     'loop_long_baseline_guard': 'reduce coupled lateral and yaw weight on long loop baselines',
     'frontend_health': 'publish FAST-LIO2 diagnostics on /lixvo/frontend_health',
+    'range_adaptive_voxel': 'sample backend clouds with distance-dependent voxel sizes',
 }
 
 
 class Session:
-    def __init__(self, output, map_name, blind, fusion, global_odom_source, map_start=None, switches=None):
+    def __init__(self, output, map_name, blind, fusion, global_odom_source, map_start=None,
+                 switches=None, lidar_range=13., params_file=None):
         self.output = output
         self.map_name = map_name
+        self.lidar_range = lidar_range
+        self.params_file = params_file
         self.map_start = map_start
         self.map_path = None
         if map_name != 'online':
@@ -119,6 +126,7 @@ class Session:
         self.stop_workers()
         self.ready = False
         self.status = {}
+        self.guard = MotionGuard()
         self.buffer = b''
         self.node_buffer = b''
         self.loop_count = 0
@@ -128,7 +136,7 @@ class Session:
         self.telemetry = self.output/f'run_{self.index:02}_{start}.csv'
         print('Telemetry:', self.telemetry, flush=True)
         print(f'--- {self.telemetry.stem} map={self.map_name} fusion={self.fusion} '
-              f'global_odom={self.global_odom_source} ---',
+              f'global_odom={self.global_odom_source} lidar_range_m={self.lidar_range} ---',
               file=self.log, flush=True)
         if self.map_name == 'online':
             prior = ['-p', 'online_mapping:=true', '-p', 'save_on_exit:=true',
@@ -151,7 +159,8 @@ class Session:
                         '-p', 'wheel_radii:='+str(WHEEL_RADII.tolist()),
                         '-p', f'imu_to_wheel_origin_m:=[{-OFFSET},0.0,{-HEIGHT}]']
         node = self.spawn([BUILD/'lixvo_node', '--ros-args', '--params-file',
-                            ROOT/'config/indoor.yaml', *prior,
+                            ROOT/'config/indoor.yaml',
+                            *(['--params-file', self.params_file] if self.params_file else []), *prior,
                             *sensors,
                             '-p', f'global_odom_source:={self.global_odom_source}',
                             '-p', 'lio_mount_rpy_deg:=[45.0,0.0,90.0]'],
@@ -192,8 +201,16 @@ class Session:
             fields = line.split()
             if fields == [b'READY']:
                 self.ready = True
+            if len(fields) == 6 and fields[0] == b'STATUS':
+                self.guard.update(fields[1].decode(), fields[2] == b'true', fields[3] == b'true',
+                                  float(fields[4]), now=float(fields[5]))
+                if not self.guard.global_valid:
+                    self.status.pop(2, None)
             if fields and fields[0] == b'POSE':
-                self.status[int(fields[1])] = tuple(map(float, fields[2:]))
+                if fields[1] != b'2' or (self.guard.fresh() and self.guard.global_valid):
+                    self.status[int(fields[1])] = tuple(map(float, fields[2:]))
+        if not self.guard.fresh():
+            self.status.pop(2, None)
 
     def close(self):
         self.stop_workers()
@@ -370,8 +387,7 @@ class View:
              f'Rise {base[2]-GROUND:.3f} m    Nose {degrees(asin(rot[2,0])):+.1f} deg')
         stats = ['ONLINE MAPPING' if session.map_name == 'online' else
                  Path(session.map_name).stem.upper()+('   BLIND START' if session.blind else '   ODOM AID')]
-        if session.map_path:
-            stats.append('RELOCALIZED' if 2 in session.status else 'RELOCALIZING')
+        stats.append(session.guard.state if session.guard.fresh() else 'NO LOCALIZATION STATUS')
         stats.append({'lio': 'FAST-LIO2', 'eskf': 'ESKF   G365',
                       'wheels': 'ESKF   G365 + 3 ENC'}[session.fusion])
         stats.append(f'LOOP SUCCESS  {session.loop_count}')
@@ -417,7 +433,8 @@ def check_ramp_localization(path, end):
 
 def run_headless(root, session, start, commands):
     try:
-        field = Field(root, start, manual=True, eskf=session.fusion != 'lio')
+        field = Field(root, start, manual=True, eskf=session.fusion != 'lio',
+                      max_range=session.lidar_range)
         session.start(start, rviz=False)
         while not session.ready:
             session.poll()
@@ -425,11 +442,11 @@ def run_headless(root, session, start, commands):
         for count, command in commands:
             for _ in range(count):
                 session.poll()
-                send_sweep(field, session.bridge.stdin, command)
+                send_sweep(field, session.bridge.stdin, session.guard.limit(command))
                 time.sleep(.08)
         end = field.frame * .1
         deadline = time.monotonic() + 3.
-        outputs = (1, 2) if session.fusion == 'lio' else (1, 2, 3)
+        outputs = (1, 2) if session.fusion == 'lio' or not session.switches.get('enable_local_optimizer', True) else (1, 2, 3)
         while min(session.status.get(i, (0.,))[0] for i in outputs) < end-.25:
             session.poll()
             if time.monotonic() > deadline:
@@ -440,12 +457,15 @@ def run_headless(root, session, start, commands):
     return end
 
 
-def check_contact(root, output, switches=None):
+def check_contact(root, output, switches=None, lidar_range=13., params_file=None):
     """Drive into the east corner, turn, reverse and stop without opening a GUI."""
-    session = Session(output, 'online', False, 'eskf', 'local_opt', switches=switches)
+    session = Session(output, 'online', False, 'eskf', 'local_opt', switches=switches,
+                      lidar_range=lidar_range, params_file=params_file)
     commands = [(15, (0., 0., False)), (28, (3., 0., False)), (10, (3., -2., False)),
                 (5, (0., 0., True)), (35, (-3., 0., False)), (11, (0., 2., False)),
                 (32, (3., 0., False)), (15, (0., 0., True))]
+    # Back out of the sparse corner and require global localization again at the end.
+    commands.extend([(55, (-2., 0., False)), (15, (0., 0., True))])
     run_headless(root, session, 'east', commands)
     with session.telemetry.open() as stream:
         rows = list(csv.DictReader(stream))
@@ -455,7 +475,22 @@ def check_contact(root, output, switches=None):
             raise RuntimeError(f'Invalid {source} telemetry')
         t, xy = np.array(data).T
         print(f'{source} peak XY error {xy.max():.3f} m')
-        if t[0] > 2. or np.diff(t).max(initial=0.) > .3 or xy.max() > .30:
+        if source == 'global':
+            with session.telemetry.with_suffix('.status.csv').open() as stream:
+                status = [r for r in csv.DictReader(stream) if r['sample_ns'] != 'n/a']
+            # Accept a gap only when health explicitly suspended global output.
+            # Require continuous local tracking, speed limiting and a fresh fix afterwards.
+            origin = int(rows[0]['sample_ns']) - round(float(rows[0]['t_s'])*1e9)
+            for i in np.flatnonzero(np.diff(t) > .3):
+                paused = [r for r in status if t[i]+.1 < (int(r['sample_ns'])-origin)*1e-9 < t[i+1]-.1]
+                if not paused or any(r['reason'] not in ('weak_geometry', 'global_stale') or
+                                     r['global_valid'] != 'false' or r['local_valid'] != 'true' or
+                                     not 0 < float(r['motion_scale']) < 1 for r in paused):
+                    raise RuntimeError(f'Unexplained global gap at {t[i]:.2f}s')
+                print(f'Global paused under speed limit {t[i]:.2f} to {t[i+1]:.2f}s')
+        elif np.diff(t).max(initial=0.) > .3:
+            raise RuntimeError(f'{source} interrupted during contact test')
+        if t[0] > 2. or xy.max() > .30:
             raise RuntimeError(f'{source} lost tracking during contact test')
 
 
@@ -463,6 +498,10 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--start', choices=STARTS, default='east')
     parser.add_argument('--root', type=Path, default=Path.home()/'lidar_and_robot')
+    parser.add_argument('--lidar-range', type=float, default=13., metavar='METRES',
+                        help='simulated return range, default 13m; backend range is set through YAML')
+    parser.add_argument('--params-file', type=Path,
+                        help='additional backend YAML overrides, applied after config/indoor.yaml')
     checks = parser.add_mutually_exclusive_group()
     checks.add_argument('--check', action='store_true', help='short scripted smoke test then exit')
     checks.add_argument('--check-contact', action='store_true',
@@ -478,13 +517,40 @@ def main():
                         help='FAST-LIO2 alone, ESKF with simulated G365, or ESKF with G365 and encoders')
     parser.add_argument('--global-odom', choices=('eskf', 'local_opt'), default=None,
                         help='global graph odometry (default: local_opt with IMU fusion, eskf with lio)')
+    parser.add_argument('--local-optimizer', action=argparse.BooleanOptionalAction, default=None,
+                        help='run Local Opt independently of graph odometry')
     for name, help_text in SWITCHES.items():
         parser.add_argument('--'+name.replace('_', '-'), action=argparse.BooleanOptionalAction,
                             default=None, help=help_text)
+    parser.add_argument('--btc-coarse-mapping-agreement-m', type=float,
+                        help='maximum translation disagreement across two mapping windows in (0, 0.25] m')
+    scales = ('loop_support_scale', 'loop_direction_scale')
+    for name in scales:
+        parser.add_argument('--'+name.replace('_', '-'), type=float, help='normalized loop variance multiplier [0,100]')
     args = parser.parse_args()
+    if not isfinite(args.lidar_range) or not .5 < args.lidar_range <= 70.:
+        parser.error('--lidar-range must be within (0.5, 70] metres')
+    if args.params_file:
+        args.params_file = args.params_file.expanduser().resolve()
+        if not args.params_file.is_file():
+            parser.error('--params-file must name an existing YAML file')
     if args.global_odom is None:
-        args.global_odom = 'eskf' if args.fusion == 'lio' else 'local_opt'
+        args.global_odom = 'eskf' if args.fusion == 'lio' or args.local_optimizer is False else 'local_opt'
     switches = {k: getattr(args, k) for k in SWITCHES if getattr(args, k) is not None}
+    if args.btc_coarse_mapping_agreement_m is not None:
+        if not 0 < args.btc_coarse_mapping_agreement_m <= .25:
+            parser.error('--btc-coarse-mapping-agreement-m must be in (0, 0.25]')
+        switches['btc_coarse_mapping_agreement_m'] = args.btc_coarse_mapping_agreement_m
+    for name in scales:
+        value = getattr(args, name)
+        if value is not None:
+            if not 0 <= value <= 100:
+                parser.error(f'{name} must be finite and in [0, 100]')
+            switches[name] = value
+    if args.local_optimizer is not None:
+        switches['enable_local_optimizer'] = args.local_optimizer
+    if args.local_optimizer is False and (args.global_odom == 'local_opt' or args.check_contact):
+        parser.error('Local Opt is required by --global-odom local_opt and --check-contact')
     if args.check_relocalization and args.map == 'online':
         parser.error('--check-relocalization requires an existing map')
     if args.global_odom == 'local_opt' and args.fusion == 'lio':
@@ -493,12 +559,12 @@ def main():
     output.mkdir(parents=True)
     os.environ['ROS_LOG_DIR'] = str(output/'ros')
     if args.check_contact:
-        return check_contact(args.root, output, switches)
+        return check_contact(args.root, output, switches, args.lidar_range, args.params_file)
     if args.map_start and (args.map in MAPS or args.map == 'online'):
         parser.error('--map-start applies only to a drive snapshot')
     try:
         session = Session(output, args.map, args.blind, args.fusion, args.global_odom,
-                          args.map_start, switches)
+                          args.map_start, switches, args.lidar_range, args.params_file)
     except (ValueError, subprocess.CalledProcessError) as exc:
         parser.error(str(exc))
     if args.check_relocalization:
@@ -510,7 +576,8 @@ def main():
         return check_ramp_localization(session.telemetry, end)
     view = sweeps = None
     try:
-        field = Field(args.root, args.start, manual=not args.check, eskf=args.fusion != 'lio')
+        field = Field(args.root, args.start, manual=not args.check, eskf=args.fusion != 'lio',
+                      max_range=args.lidar_range)
         view = View(field)
         view.start = args.start
         view.follow = args.start in ('red', 'blue')
@@ -533,7 +600,8 @@ def main():
                 view.pressed.clear()
                 session.start(view.start)
                 sweeps.close()
-                field = Field(args.root, view.start, manual=not args.check, eskf=args.fusion != 'lio')
+                field = Field(args.root, view.start, manual=not args.check, eskf=args.fusion != 'lio',
+                              max_range=args.lidar_range)
                 sweeps = SweepWorker(field, session.bridge.stdin)
             frame = sweeps.frame
             command = view.command()
@@ -579,7 +647,7 @@ def main():
                     state = 'RAMP'
                 else:
                     state = 'DRIVING'
-            if active and sweeps.submit(command):
+            if active and sweeps.submit(session.guard.limit(command)):
                 view.pressed.clear()
             if session.ready and frame >= 20 and 1 not in session.status and time.monotonic()-session.started > 12:
                 raise RuntimeError(f'No FAST-LIO odometry, check {session.log.name}')

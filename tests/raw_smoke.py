@@ -35,7 +35,8 @@ def test():
     msg.header.frame_id = 'livox_frame'
     processes = []
     try:
-        processes.append(subprocess.Popen(['ros2', 'launch', 'rc_lixvo', 'indoor.launch.py']))
+        processes.append(subprocess.Popen(['ros2', 'launch', 'rc_lixvo', 'indoor.launch.py',
+                                            'external_imu:=false', 'global_odom_source:=eskf']))
         for _ in range(200):
             if scan.get_subscription_count() and imu.get_subscription_count():
                 break

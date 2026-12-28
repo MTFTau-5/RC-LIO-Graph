@@ -11,7 +11,7 @@ struct GeometryHealth {
   Vec weakest = Vec::Zero();
   bool degraded() const { return planes < 10 || ratio < .01; }
 };
-GeometryHealth geometryHealth(const Submap &);
+GeometryHealth geometryHealth(const Submap &, bool sparsePlaneSupport = false);
 
 // The sensor stamp is used for kinematics. A separate clock detects a silent
 // stream even when no more sensor messages arrive.
@@ -33,6 +33,7 @@ public:
                bool accepted = true);
   void invalid(Time now);
   void poll(Time now);
+  void timeout(Time now, const char *reason);
 
 private:
   Time lastArrival;

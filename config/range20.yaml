@@ -1,0 +1,15 @@
+# 体育馆外围结构扩距方案，叠加在 indoor.yaml 后使用。
+# 小场地历史数据未显示精度优势，因此不替换室内默认配置。
+# 仿真还需传 --lidar-range 20，实机需核对前端是否发布远距离回波。
+lixvo:
+  ros__parameters:
+    pointcloud_max_range_m: 20.0
+    range_adaptive_voxel: true
+    voxel_m: 0.07
+    range_breakpoints_m: [5.0, 12.0, 25.0]
+    range_voxel_scale: [1.0, 2.0, 4.0, 6.0]
+    sc_range_m: 20.0
+    sc_rings: 20
+    sc_sectors: 48
+    sc_longitudinal: 40
+    sc_lateral: 40

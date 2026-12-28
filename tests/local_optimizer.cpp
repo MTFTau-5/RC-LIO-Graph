@@ -24,7 +24,11 @@ int main() {
       lio.translation() = seed.v * (double(t) / second);
       seed.pose = lio;
       seed.pose.translation().y() += .01;
-      const auto result = optimizer.update(t, seed, lio);
+      State estimate;
+      const auto result = optimizer.update(t, seed, lio, calibratedNoise(), &estimate);
+      if (!result || estimate.t != t || !estimate.cov.allFinite() || estimate.cov.llt().info() != Eigen::Success ||
+          !estimate.pose.isApprox(*result) || (estimate.v - seed.v).norm() > .001)
+        throw std::runtime_error("invalid endpoint state or marginal covariance");
       if (!result || !result->matrix().allFinite() ||
           (result->translation() - lio.translation()).norm() > 1e-3)
         throw std::runtime_error("invalid optimized pose");
@@ -34,6 +38,15 @@ int main() {
       if (optimizer.size() != retained.size())
         throw std::runtime_error("wrong number of retained states");
     }
+    for (int i = 0; i < 2000; ++i) {
+      t += second / 200;
+      optimizer.addImu({t, Vec::Zero(), Vec(0, 0, 9.80665)});
+    }
+    seed.t = t;
+    if (optimizer.update(t, seed, seed.pose) || optimizer.size())
+      throw std::runtime_error("expired IMU start retained a stale graph");
+    if (!optimizer.update(t, seed, seed.pose) || optimizer.size() != 1)
+      throw std::runtime_error("could not start a fresh graph");
   } catch (const std::exception &error) {
     std::cerr << "local_opt at " << double(t) / second << " s: " << error.what() << '\n';
     return 1;

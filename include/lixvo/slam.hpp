@@ -40,13 +40,15 @@ struct Config {
   int btcPlanes = 5, btcSummary = 6;
   double btcResolution = .20, btcNms = .35;
   bool btcAdaptiveCorners = true, btcPostIcpInliers = true;
+  // Sparse range layers need neighboring voxels to fit a planar patch.
+  bool sparsePlaneSupport = false;
 };
 inline const char *vocabularyTag(const Config &c) {
   return c.legacy ? "LIXVO1-r4z16" : "LIXVO2-BTC-z50";
 }
 double dice(Bits, Bits);
 Features legacyExtract(const Submap &, const Config &);
-Features extract(const Submap &, const Config &);
+Features extract(const Submap &, const Config &, size_t *strong = nullptr);
 double legacyContextScore(const Features &, const Features &);
 struct CornerSupport {
   int count = 0;
@@ -133,15 +135,43 @@ struct SlamOptions {
   bool btcCoarseRegistration = false;
   bool loopAdaptiveCovariance = false;
   bool loopLongBaselineGuard = false;
+  // The original switch remains a master override for both session types.
+  bool btcCoarseMapping = true, btcCoarseQuery = true;
+  double coarseMappingAgreement = .25;
+  double loopSupportScale = 1., loopDirectionScale = 1.;
+  bool coarseEnabled(bool hasPriorMap) const {
+    return btcCoarseRegistration && (hasPriorMap ? btcCoarseQuery : btcCoarseMapping);
+  }
+  void validate() const;
 };
 struct CoarseRegistrationStats {
   size_t attempts = 0, seeds = 0;
   bool proposed = false, confirmed = false;
 };
+struct RetrievalStats {
+  std::vector<Time> ranked;
+  int forwardRejected = 0, reciprocalRejected = 0, ambiguous = 0, gated = 0;
+  bool searched = false, pending = false;
+};
 struct LoopSupport {
   int forwardSeed = 0, reverseSeed = 0;
   int forward = 0, reverse = 0;
   bool distributed = false;
+};
+// Optional per-window evidence for offline comparisons. Never serialized into maps.
+struct WindowAudit {
+  struct Candidate {
+    int target;
+    bool coarse;
+    double overlap;
+    LoopSupport support;
+  };
+  double agreement = 0., innovation = 0.;
+  size_t strong = 0;
+  std::vector<Key> corners;
+  std::vector<Time> blindRanking;
+  std::vector<Candidate> candidates;
+  Mat6 rawCovariance = Mat6::Zero();
 };
 struct LoopNoise {
   double baseline = 0, yawLateralCorrelation = 0;
@@ -166,6 +196,7 @@ class Slam {
   Relocalization relocation;
   SlamOptions options;
   CoarseRegistrationStats coarse;
+  RetrievalStats retrieval;
   LoopSupport confirmedSupport;
   LoopNoise confirmedNoise;
   std::optional<MappingProgress> progress;
@@ -190,10 +221,12 @@ public:
   explicit Slam(Config c = {}, Vocabulary v = {}, WindowConfig w = {}, bool onlineMapping = false,
                 SlamOptions = {});
   explicit Slam(Snapshot old, Relocalization = {}, SlamOptions = {});
-  bool process(Submap);
+  bool process(Submap, WindowAudit *audit = nullptr);
+  void resetTracking() { pending.reset(); }
   std::optional<Pose> correction() const;
   const Snapshot &snapshot() const { return data; }
   const CoarseRegistrationStats &coarseStats() const { return coarse; }
+  const RetrievalStats &retrievalStats() const { return retrieval; }
   const LoopSupport &loopSupport() const { return confirmedSupport; }
   const LoopNoise &loopNoise() const { return confirmedNoise; }
   const std::optional<MappingProgress> &mappingProgress() const { return progress; }

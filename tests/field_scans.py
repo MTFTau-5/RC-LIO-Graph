@@ -7,11 +7,12 @@ import mujoco
 import numpy as np
 
 
+from field_environment import venue, move_actors
 from field_route import LAP, moving_pose, route, survey
 
 
 def raw_run(model, data, beams, name, rng, phase, height, dest, body_to_sensor, roll,
-            bidirectional, external_rng):
+            bidirectional, external_rng, max_range=13., dynamic=False):
     # Render in world coordinates but emit both sensors in their tilted axes.
     # The Euclidean origin is the shared IMU and laser centre.
     n = 1000  # 5 ms per group at 200 kHz
@@ -22,6 +23,8 @@ def raw_run(model, data, beams, name, rng, phase, height, dest, body_to_sensor, 
     flat = []
     for i in range(frames*20):
         t = i/200.
+        if dynamic:
+            move_actors(model, data, t+phase/10000)
         p = moving_pose(name, t, bidirectional)
         prev, nxt = moving_pose(name, t-.005, bidirectional), moving_pose(name, t+.005, bidirectional)
         ax, ay = ((prev+nxt-2*p)/.005**2)[:2]
@@ -40,7 +43,7 @@ def raw_run(model, data, beams, name, rng, phase, height, dest, body_to_sensor, 
         world = local @ np.array([[c,s,0],[-s,c,0],[0,0,1.]])
         mujoco.mj_multiRay(model, data, np.array([x,y,height]), world.ravel(), None,
                            True, -1, ids, dist, normals.ravel(), n, 70.)
-        ok = (dist >= .5) & (dist <= 13.) & (rng.random(n) >= .1)
+        ok = (dist >= .5) & (dist <= max_range) & (rng.random(n) >= .1)
         xyz.append((local[ok] @ body_to_sensor.T) * (dist[ok]+rng.normal(0,.02,ok.sum()))[:,None])
         offsets.append((np.flatnonzero(ok) + (i%20)*n) * 5000)
         sizes.append(ok.sum())
@@ -48,16 +51,18 @@ def raw_run(model, data, beams, name, rng, phase, height, dest, body_to_sensor, 
     if np.max(np.linalg.norm(np.array(imu)[:, :3], axis=1)) > 2.:
         raise ValueError('unexpected gyro spike')
     np.savez(dest/(name+'_raw.npz'), xyz=np.vstack(xyz).astype('f4'), offsets=np.concatenate(offsets),
-             imu=imu, external_imu=external_imu, height=height,
+             imu=imu, external_imu=external_imu, height=height, max_range_m=max_range,
              flat=np.array(flat).reshape(-1,20).sum(1),
              counts=np.array(sizes).reshape(-1,20).sum(1), roll=roll)
     np.savetxt(dest/(name+'_truth.csv'), truth, delimiter=',', header='x,y,yaw')
     print(name, 'raw scans ready', sum(sizes)//frames, 'points/frame, horizontal returns %.1f%%' % (100*sum(flat)/sum(sizes)), flush=True)
 
 
-def generate(root, dest, height, frames, seed, roll, raw, bidirectional, raw_map):
+def generate(root, dest, height, frames, seed, roll, raw, bidirectional, raw_map, max_range=13., environment='A', holdout=False):
+    if not np.isfinite(max_range) or not .5 < max_range <= 70.:
+        raise ValueError('max_range must be within (0.5, 70] metres')
     dest.mkdir(parents=True, exist_ok=True)
-    model = mujoco.MjModel.from_xml_path(str(root/'rc2027_field/field_with_objects.xml'))
+    model = venue(root/'rc2027_field/field_with_objects.xml', environment)
     data = mujoco.MjData(model)
     mujoco.mj_forward(model, data)
     pattern = root/'catkin_ws/src/livox_laser_simulation/scan_mode/mid360.csv'
@@ -71,7 +76,8 @@ def generate(root, dest, height, frames, seed, roll, raw, bidirectional, raw_map
     count = 20000
     distances = np.empty(count)
     ids = np.empty(count, dtype=np.int32)
-    for k, name in enumerate(('north','south','east','west','mapping')):
+    names = ['north', 'south', 'east', 'west', 'mapping']
+    for k, name in enumerate(names + (['holdout'] if holdout else [])):
         rng = np.random.default_rng(seed+k)
         x0,y0,a0 = route(name, 0.)
         c0,s0 = np.cos(a0),np.sin(a0)
@@ -80,7 +86,7 @@ def generate(root, dest, height, frames, seed, roll, raw, bidirectional, raw_map
             if (name == 'mapping' and raw_map) or (name != 'mapping' and raw):
                 raw_run(model, data, beams, name, rng, phase, height, dest, body_to_sensor,
                         roll, bidirectional and name == 'mapping',
-                        np.random.default_rng(seed + k + 1_000_003))
+                        np.random.default_rng(seed + k + 1_000_003), max_range, environment == 'D')
             continue
         sizes = []
         with (dest/(name+'.bin')).open('wb') as f, (dest/(name+'.csv')).open('w') as truth:
@@ -89,6 +95,8 @@ def generate(root, dest, height, frames, seed, roll, raw, bidirectional, raw_map
             mapping_frames = 901 if bidirectional else 431
             for i in range(mapping_frames if name == 'mapping' else frames):
                 t = i*.1
+                if environment == 'D':
+                    move_actors(model, data, t+phase/10000)
                 x,y,yaw = survey(t, bidirectional) if name == 'mapping' else route(name, t)
                 writer.writerow([i,x,y,height,yaw])
                 local = beams[(phase + i*count + np.arange(count)) % len(beams)]
@@ -96,7 +104,7 @@ def generate(root, dest, height, frames, seed, roll, raw, bidirectional, raw_map
                 world = local @ np.array([[c,s,0],[-s,c,0],[0,0,1.]])
                 mujoco.mj_multiRay(model,data,np.array([x,y,height]),world.ravel(),None,True,-1,
                                    ids,distances,None,count,70.)
-                ok = (distances >= .5) & (distances <= 13.) & (rng.random(count) >= .1)
+                ok = (distances >= .5) & (distances <= max_range) & (rng.random(count) >= .1)
                 cloud = local[ok] * (distances[ok]+rng.normal(0,.02,ok.sum()))[:,None]
                 # Separate odometry frame with unknown global origin and heading, plus accumulated drift.
                 dx,dy = x-x0,y-y0
@@ -121,8 +129,13 @@ if __name__ == '__main__':
     parser.add_argument('--roll', type=float, default=45., help='scanner roll in degrees')
     parser.add_argument('--frames', type=int, default=431, choices=range(19,432), metavar='19..431')
     parser.add_argument('--seed', type=int, default=2027)
+    parser.add_argument('--range-m', type=float, default=13.,
+                        help='return range in metres; default 13 preserves historical input data')
+    parser.add_argument('--environment', choices=list('ABCD'), default='A')
+    parser.add_argument('--holdout', action='store_true')
     parser.add_argument('--raw', action='store_true', help='generate raw scans and IMU for ROS 2 replay')
     parser.add_argument('--raw-map', action='store_true', help='generate a raw mapping lap for ROS 2')
     parser.add_argument('--bidirectional', action='store_true', help='repeat the mapping circuit in reverse')
     a = parser.parse_args()
-    generate(a.root, a.out, a.height, a.frames, a.seed, a.roll, a.raw, a.bidirectional, a.raw_map)
+    generate(a.root, a.out, a.height, a.frames, a.seed, a.roll, a.raw, a.bidirectional, a.raw_map,
+             a.range_m, a.environment, a.holdout)

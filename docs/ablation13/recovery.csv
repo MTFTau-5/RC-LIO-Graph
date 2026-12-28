@@ -1,0 +1,13 @@
+source,sensor,seconds,global_recovery_ms,jump_m
+local_opt,lio,0.5,1434.740562,0
+local_opt,lio,1,1409.718837,0
+local_opt,lio,3,1409.841081,0
+local_opt,lio,5,1409.962016,0
+local_opt,lio,10,1454.919519,0
+local_opt,imu,0.5,1409.732012,0
+eskf,lio,0.5,1409.634454,0
+eskf,lio,1,1439.636219,0
+eskf,lio,3,1405.102108,0
+eskf,lio,5,1444.706261,0
+eskf,lio,10,1444.657792,0
+eskf,imu,0.5,1414.618476,0

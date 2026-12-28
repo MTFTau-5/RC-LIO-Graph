@@ -1,0 +1,13 @@
+# 距离与降采样的旧版对照配置，叠加到 indoor.yaml 后使用。
+# 仅恢复旧距离、体素和平面支持策略，其他算法仍由当前 indoor.yaml 配置。
+# 仿真还需传 --lidar-range 13，完整复现旧输入必须使用相同原始数据。
+lixvo:
+  ros__parameters:
+    pointcloud_max_range_m: 13.0
+    range_adaptive_voxel: false
+    voxel_m: 0.07
+    sc_range_m: 12.0
+    sc_rings: 12
+    sc_sectors: 48
+    sc_longitudinal: 24
+    sc_lateral: 24

@@ -140,7 +140,10 @@ class Robot:
 
 
 class Field:
-    def __init__(self, root, start, manual=False, eskf=False):
+    def __init__(self, root, start, manual=False, eskf=False, max_range=13.):
+        if not np.isfinite(max_range) or not .5 < max_range <= 70.:
+            raise ValueError('lidar range must be finite and within (0.5, 70] metres')
+        self.max_range = max_range
         import mujoco as mj
         self.model = mj.MjModel.from_xml_path(str(root/'rc2027_field/field_with_objects.xml'))
         self.data = mj.MjData(self.model)
@@ -195,7 +198,7 @@ class Field:
             rays = self.level[idx] @ mid.T
             mj.mj_multiRay(self.model, self.data, origin, rays.ravel(), None, True, -1,
                            self.ids, self.dist, None, 1000, 70.)
-            ok = (self.dist >= .5) & (self.dist <= 13.) & (self.rng.random(1000) >= .1)
+            ok = (self.dist >= .5) & (self.dist <= self.max_range) & (self.rng.random(1000) >= .1)
             depth = (self.dist[ok]+self.rng.normal(0, .02, ok.sum()))[:, None]
             # Last three columns are visualization-only field hits, never used in the estimator.
             hits.append(np.column_stack((self.beams[idx[ok]]*depth, np.flatnonzero(ok)+k*1000,

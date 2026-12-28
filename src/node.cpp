@@ -1,12 +1,16 @@
 #include "lixvo/slam.hpp"
 #include "lixvo/frontend_health.hpp"
-#include "lixvo/local_optimizer.hpp"
+#include "lixvo/async_optimizer.hpp"
+#include "lixvo/localization.hpp"
+#include "lixvo/imu_monitor.hpp"
+#include "lixvo/snapshot_writer.hpp"
 #include <condition_variable>
 #include <diagnostic_msgs/msg/diagnostic_array.hpp>
 #include <filesystem>
 #include <fstream>
 #include <map>
 #include <nav_msgs/msg/odometry.hpp>
+#include <numeric>
 #include <rclcpp/rclcpp.hpp>
 #include <sensor_msgs/msg/imu.hpp>
 #include <sensor_msgs/msg/joint_state.hpp>
@@ -29,22 +33,56 @@ class Adapter : public rclcpp::Node {
   std::unique_ptr<Slam> slam;
   std::unique_ptr<Windows> windows;
   Filter filter;
-  LocalOptimizer localOptimizer;
+  std::unique_ptr<AsyncOptimizer> optimizer;
+  OptimizerGate gate;
+  std::unique_ptr<SnapshotWriter> writer;
+  struct Observation {
+    Pose pose;
+    Mat6 noise;
+    Time received;
+    bool frontend;
+  };
+  struct GraphPose {
+    Pose local;
+    std::optional<Pose> optimized;
+    Time deadline;
+    uint64_t session;
+  };
+  MeasurementTime lastLio, lastOpt, lastGlobal;
+  std::optional<Time> imuReceived, lastPublished, lastPublishedStamp, completed;
+  Time sensorTime = 0, lastStatus = 0, lastHealth = 0, globalTimeout = 2 * second, alignmentTimeout = 60 * second;
+  std::optional<Time> seekingSince;
+  size_t unmatched = 0, dropped = 0, lateOpt = 0, imuDrops = 0;
+  std::optional<Time> anchorTime;
+  bool imuLost = false, lost = false, useCovariance = false, frontendNoise = false;
+  bool optValid = false, seekingMap = false, hasPrior = false;
+  Time optWait = 60000000;
+  unsigned weakWindows = 0;
+  double weakVariance = 0;
+  Vec weakAxis = Vec::Zero();
+  std::string source = "none", priorPath;
+  SlamOptions runtime;
+  Relocalization relocation;
+  uint64_t epoch = 0, sourceVersion = 0;
+  rclcpp::Publisher<Diagnostics>::SharedPtr statusPub;
   std::optional<FrontendHealth> health;
   std::optional<GeometryHealth> geometry;
   FrontendHealth::Level reported = FrontendHealth::Level::Waiting;
   rclcpp::Publisher<Diagnostics>::SharedPtr healthPub;
   rclcpp::TimerBase::SharedPtr healthTimer;
-  std::optional<Pose> localOptCorrection;
   std::optional<Time> lastImuTime;
   bool imuMode = false, started = false, graphUsesLocalOpt = false;
   std::string graphOdomSource = "eskf";
   std::deque<Imu> startup;
-  std::map<Time, Pose> poses;
+  std::map<Time, GraphPose> poses;
   std::map<Time, Points::ConstSharedPtr> clouds;
-  std::map<Time, Pose> future;
+  std::map<Time, Observation> future;
   std::map<Time, Wheel> pendingWheels;
   Mat wheelGeometry, imuRotation;
+  std::optional<ImuMonitor> monitorImu;
+  Time imuTimeOffset = 0, wheelTimeOffset = 0;
+  size_t invalidWheel = 0;
+  std::vector<std::string> wheelNames;
   Mat lioToBody = Mat::Identity();
   Vec imuOffset = Vec::Zero(), wheelOffset = Vec::Zero();
   Vec radii;
@@ -55,7 +93,7 @@ class Adapter : public rclcpp::Node {
   Time lastMapCloud = 0;
   rclcpp::Subscription<Odom>::SharedPtr odomSub;
   rclcpp::Subscription<Points>::SharedPtr cloudSub;
-  rclcpp::Subscription<Inertial>::SharedPtr imuSub;
+  rclcpp::Subscription<Inertial>::SharedPtr imuSub, internalImuSub;
   rclcpp::Subscription<Wheels>::SharedPtr wheelSub;
   rclcpp::Publisher<Odom>::SharedPtr local, global, localOptimized;
   rclcpp::Service<Trigger>::SharedPtr saveService;
@@ -64,15 +102,104 @@ class Adapter : public rclcpp::Node {
     Time t;
     Pose pose;
     Points::ConstSharedPtr points;
+    Pose local;
+    uint64_t epoch, version;
+    bool optimized;
   };
   std::deque<Input> queue;
   std::optional<Pose> correction;
   std::mutex mutex;
   std::condition_variable ready;
-  bool stop = false, save = false, awaitingRelocalization = false;
+  bool stop = false, save = false, saving = false, awaitingRelocalization = false;
+  bool mapAvailable = false;
   std::thread backend;
 
+  LocalizationStatus status(Time nowNs, std::optional<Pose> *transform = nullptr) {
+    std::lock_guard<std::mutex> lock(mutex);
+    if (transform)
+      *transform = correction;
+    const auto &wheel = filter.wheelInnovation();
+    const bool slip = wheel && wheel->rejectedRows && sensorTime - wheel->t <= 200000000;
+    const bool timeout = seekingSince && nowNs - *seekingSince > alignmentTimeout;
+    return localizationStatus(health->status(), started, imuLost, lastLio.age(sensorTime, nowNs),
+                              correction ? lastGlobal.age(sensorTime, nowNs) : -1,
+                              weakWindows >= 3, seekingMap,
+                              timeout, graphUsesLocalOpt && !optValid, slip, globalTimeout);
+  }
+  void reportStatus(Time n) {
+    auto st = status(n);
+    Diagnostics msg;
+    msg.header.stamp = rclcpp::Time(n);
+    auto &d = msg.status.emplace_back();
+    d.name = "lixvo/localization";
+    d.hardware_id = "lixvo_body";
+    d.message = st.state;
+    d.level = !st.localValid ? d.ERROR : st.motionScale < 1. ? d.WARN : d.OK;
+    auto add = [&](const char *key, std::string value) {
+      auto &v = d.values.emplace_back();
+      v.key = key;
+      v.value = std::move(value);
+    };
+    auto time = [](std::optional<Time> t) { return t ? std::to_string(*t) : "n/a"; };
+    auto age = [&](const MeasurementTime &m) {
+      return m.stamp ? std::to_string(m.age(sensorTime, n) * 1e-6) : "n/a";
+    };
+    add("reason", st.reason);
+    add("local_valid", st.localValid ? "true" : "false");
+    add("global_valid", st.globalValid ? "true" : "false");
+    add("motion_scale", std::to_string(st.motionScale));
+    add("active_odom_source", st.localValid ? source : "none");
+    add("last_lio_age_ms", age(lastLio));
+    add("last_opt_age_ms", age(lastOpt));
+    add("last_lio_ns", time(lastLio.stamp));
+    add("last_opt_ns", time(lastOpt.stamp));
+    add("lio_received_ns", lastLio.stamp ? time(lastLio.received) : "n/a");
+    add("imu_received_ns", time(imuReceived));
+    add("opt_completed_ns", time(completed));
+    add("local_sample_ns", time(lastPublishedStamp));
+    add("local_published_ns", time(lastPublished));
+    add("optimizer_enabled", optimizer ? "true" : "false");
+    add("opt_valid", optValid ? "true" : "false");
+    add("opt_session", std::to_string(optimizer ? optimizer->session() : 0));
+    add("opt_queue", std::to_string(optimizer ? optimizer->depth() : 0));
+    add("opt_dropped", std::to_string(lateOpt + (optimizer ? optimizer->dropped() : 0)));
+    add("unmatched", std::to_string(unmatched));
+    add("imu_dropped", std::to_string(imuDrops));
+    add("lio_rejected", std::to_string(health->status().rejected));
+    add("lio_covariance_source", frontendNoise ? "frontend" : "calibrated");
+    const auto &lio = filter.lioInnovation();
+    const auto &wheel = filter.wheelInnovation();
+    add("lio_nis", lio ? std::to_string(lio->nis) : "n/a");
+    add("wheel_invalid", std::to_string(invalidWheel));
+    add("lio_nis_ns", lio ? time(lio->t) : "n/a");
+    add("wheel_nis_ns", wheel ? time(wheel->t) : "n/a");
+    if (monitorImu) {
+      const auto &m = *monitorImu;
+      add("imu_pair_ns", time(m.stamp));
+      add("imu_pairs", std::to_string(m.comparisons));
+      add("imu_saturations", std::to_string(m.saturations));
+      add("imu_vibration_events", std::to_string(m.vibrations));
+      if (m.stamp) {
+        add("imu_gyro_error_rad_s", std::to_string(m.gyroResidual.norm()));
+        add("imu_accel_error_m_s2", std::to_string(m.accelResidual.norm()));
+      }
+    }
+    add("wheel_nis", wheel && wheel->dimensions ? std::to_string(wheel->nis) : "n/a");
+    add("wheel_dof", std::to_string(wheel ? wheel->dimensions : 0));
+    add("wheel_rejected_mask", std::to_string(wheel ? wheel->rejectedRows : 0));
+    {
+      std::lock_guard<std::mutex> lock(mutex);
+      add("last_global_update_age_ms", age(lastGlobal));
+      add("last_global_update_ns", time(lastGlobal.stamp));
+      add("backend_dropped", std::to_string(dropped));
+      add("backend_queue", std::to_string(queue.size()));
+    }
+    statusPub->publish(msg);
+    lastStatus = n;
+  }
   void reportHealth(bool periodic = false) {
+    if (!healthPub)
+      return;
     using Level = FrontendHealth::Level;
     using Diagnostic = diagnostic_msgs::msg::DiagnosticStatus;
     const auto &s = health->status();
@@ -147,46 +274,173 @@ class Adapter : public rclcpp::Node {
     }
     healthPub->publish(msg);
   }
+  void invalidateOptimizer() {
+    if (optimizer)
+      optimizer->reset();
+    gate.invalidate();
+    optValid = false;
+  }
+  void loseTracking() {
+    if (lost)
+      return;
+    lost = true;
+    invalidateOptimizer();
+    poses.clear();
+    clouds.clear();
+    source = "none";
+    std::lock_guard<std::mutex> lock(mutex);
+    ++epoch;
+    dropped += queue.size();
+    queue.clear();
+    correction.reset();
+    seekingMap = hasPrior;
+    if (hasPrior)
+      mapAvailable = false;
+    seekingSince.reset();
+    weakWindows = 0;
+    geometry.reset();
+  }
   void invalidOdom() {
-    if (health) {
-      health->invalid(now().nanoseconds());
-      reportHealth();
+    health->invalid(now().nanoseconds());
+    if (health->status().level == FrontendHealth::Level::Lost)
+      loseTracking();
+    reportHealth();
+  }
+  void observe(Time t, const Observation &m, const std::optional<Pose> &prediction, bool accepted,
+               const State *seed) {
+    const Time n = now().nanoseconds();
+    health->observe(n, t, m.pose, prediction, accepted);
+    reportHealth();
+    const auto &h = health->status();
+    if (h.level == FrontendHealth::Level::Lost)
+      loseTracking();
+    if (!accepted || h.stamp != t || h.bad || (lastLio.stamp && t <= *lastLio.stamp))
+      return;
+    lastLio = {t, m.received};
+    frontendNoise = m.frontend;
+    if (h.level != FrontendHealth::Level::Ok || lastLio.age(sensorTime, n) > 300000000)
+      return;
+    lost = false;
+    if (!seekingSince)
+      seekingSince = n;
+    if (optimizer && seed) {
+      const auto before = optimizer->session();
+      optimizer->submit(*seed, m.pose, m.noise, m.received);
+      if (before != optimizer->session()) {
+        optValid = false;
+        gate.invalidate();
+      }
+    }
+    poses[t] = {seed ? seed->pose : m.pose, {}, graphUsesLocalOpt ? n + optWait : 0,
+                optimizer ? optimizer->session() : 0};
+  }
+  void collect(Time n) {
+    if (!optimizer)
+      return;
+    const auto session = optimizer->session();
+    for (auto &r : optimizer->take()) {
+      auto it = poses.find(r.t);
+      const bool tooLate = n - r.received > gate.maxAge ||
+                           (graphUsesLocalOpt && it != poses.end() && n > it->second.deadline);
+      if (tooLate || r.session != session || (gate.last && r.t <= *gate.last)) {
+        ++lateOpt;
+        continue;
+      }
+      completed = r.completed;
+      optValid = gate.accept(r, sensorTime, session);
+      if (it != poses.end()) {
+        it->second.deadline = 0;
+        if (optValid && graphUsesLocalOpt)
+          it->second.optimized = r.solution->pose;
+      }
+      if (!optValid || !status(n).localValid)
+        continue;
+      lastOpt = {r.t, r.received};
+      // Publish only measured optimizer endpoints, never relabel a held correction.
+      Odom msg;
+      msg.header.stamp = rclcpp::Time(r.t);
+      msg.header.frame_id = "odom";
+      msg.child_frame_id = "lixvo_body";
+      fillPose(msg, r.solution->pose);
+      fillUncertainty(msg, *r.solution, Mat::Identity());
+      if (const auto omega = filter.angularVelocityAt(r.t)) {
+        const auto state = filter.stateAt(r.t);
+        fillTwist(msg, *r.solution, *omega + state->bg - r.solution->bg);
+      }
+      localOptimized->publish(msg);
+    }
+    if (optValid && lastOpt.age(sensorTime, n) > gate.maxAge) {
+      gate.invalidate();
+      optValid = false;
+    }
+    if (!optValid && source == "local_opt") {
+      std::lock_guard<std::mutex> lock(mutex);
+      source = "none";
+      ++sourceVersion;
+      correction.reset();
     }
   }
-
   void pair() {
+    const Time n = now().nanoseconds();
     while (!clouds.empty() && !poses.empty()) {
       auto c = clouds.begin();
       auto p = poses.begin();
       if (c->first == p->first) {
-        std::lock_guard<std::mutex> lock(mutex);
-        if (queue.size() == 12) {
-          queue.pop_front();
-          RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 2000,
-                               "backend overloaded, dropping oldest scan");
+        const auto &entry = p->second;
+        if (entry.deadline > n)
+          break;
+        if (entry.deadline && graphUsesLocalOpt) {
+          gate.invalidate();
+          optValid = false;
         }
-        queue.push_back({p->first, p->second, c->second});
-        ready.notify_one();
+        const bool optimized = optValid && entry.optimized && optimizer && entry.session == optimizer->session() &&
+                               sensorTime - p->first <= gate.maxAge;
+        const std::string selected = !imuMode ? "lio" : optimized ? "local_opt" : "eskf";
+        const auto &wheel = filter.wheelInnovation();
+        if (health->status().level == FrontendHealth::Level::Ok && !lost &&
+            lastLio.age(sensorTime, n) <= 300000000 &&
+            !(wheel && wheel->rejectedRows && sensorTime - wheel->t <= 200000000)) {
+          std::lock_guard<std::mutex> lock(mutex);
+          if (source != selected) {
+            source = selected;
+            ++sourceVersion;
+            correction.reset();
+          }
+          if (queue.size() == 12) {
+            queue.pop_front();
+            ++dropped;
+          }
+          queue.push_back({p->first, optimized ? *entry.optimized : entry.local, c->second,
+                           entry.local, epoch, sourceVersion, optimized});
+          ready.notify_one();
+        } else
+          ++unmatched;
         clouds.erase(c);
         poses.erase(p);
-      } else if (c->first < p->first)
-        clouds.erase(c);
-      else
-        poses.erase(p);
+      } else {
+        ++unmatched;
+        if (c->first < p->first)
+          clouds.erase(c);
+        else
+          poses.erase(p);
+      }
     }
-    while (clouds.size() > 32)
+    while (clouds.size() > 32) {
       clouds.erase(clouds.begin());
-    while (poses.size() > 32)
+      ++unmatched;
+    }
+    while (poses.size() > 32) {
       poses.erase(poses.begin());
+      ++unmatched;
+    }
   }
   void mappingUpdate(const Snapshot &state) {
     const auto &p = *slam->mappingProgress();
     RCLCPP_INFO(get_logger(), "mapping distance=%.2fm local_icp=%zu revisits=%zu/2 ready=%d",
                 p.distance, p.localEdges, p.revisits, p.ready);
     if (p.ready && !stablePath.empty()) {
-      state.save(stablePath);
-      RCLCPP_INFO(get_logger(), "saved stable map %s", stablePath.c_str());
-      stablePath.clear();
+      if (writer->submit(stablePath, state))
+        stablePath.clear();
     }
     const auto t = state.nodes.back().map.end;
     if (!mapCloud->get_subscription_count() || (lastMapCloud && t - lastMapCloud < 2 * second))
@@ -210,6 +464,8 @@ class Adapter : public rclcpp::Node {
     lastMapCloud = t;
   }
   void run() {
+    uint64_t activeEpoch = 0, activeVersion = 0;
+    std::optional<Input> previous;
     for (;;)
       try {
         Input input{};
@@ -225,33 +481,88 @@ class Adapter : public rclcpp::Node {
           } else {
             input = std::move(queue.front());
             queue.pop_front();
+            if (input.epoch != epoch || input.version != sourceVersion) {
+              ++dropped;
+              continue;
+            }
           }
         }
         if (write) {
-          if (!slam->correction())
-            throw std::runtime_error("map not initialized or aligned");
-          slam->snapshot().save(savePath);
-          RCLCPP_INFO(get_logger(), "saved %s", savePath.c_str());
+          if (!slam->correction() || !writer->submit(savePath, slam->snapshot())) {
+            std::lock_guard<std::mutex> lock(mutex);
+            saving = false;
+            RCLCPP_ERROR(get_logger(), "map unavailable or storage busy");
+          }
           continue;
         }
+        if (activeEpoch != input.epoch) {
+          if (hasPrior) {
+            auto prior = Snapshot::load(priorPath);
+            prior.config.btcAdaptiveCorners = slam->snapshot().config.btcAdaptiveCorners;
+            prior.config.btcPostIcpInliers = slam->snapshot().config.btcPostIcpInliers;
+            slam = std::make_unique<Slam>(std::move(prior), relocation, runtime);
+            awaitingRelocalization = true;
+          } else {
+            slam->resetTracking();
+          }
+        }
+        if (activeEpoch != input.epoch || activeVersion != input.version) {
+          if (activeEpoch == input.epoch && previous && !previous->optimized && input.optimized &&
+              input.version == activeVersion + 1) {
+            // Both estimates are available at this stamp. Keep the ESKF warm-up scans
+            // in the new frame without shifting the sampling phase of every later window.
+            windows->rebase(input.pose * input.local.inverse());
+          } else {
+            // No trustworthy simultaneous pair on fallback. Discard every old opt scan.
+            windows = std::make_unique<Windows>(slam->snapshot().windows);
+            previous.reset();
+          }
+          activeEpoch = input.epoch;
+          activeVersion = input.version;
+        }
         const auto &msg = *input.points;
-        Scan scan{input.t, input.pose, {}};
+        Scan scan{input.t, input.pose, {}, -imuOffset};
         sensor_msgs::PointCloud2ConstIterator<float> x(msg, "x"), y(msg, "y"), z(msg, "z");
         for (; x != x.end(); ++x, ++y, ++z) {
           Vec p(*x, *y, *z);
-          if (p.allFinite() && p.norm() <= 13.)
-            scan.points.push_back(lioToBody * p - imuOffset);
+          scan.points.push_back(lioToBody * p - imuOffset);
         }
         if (scan.points.empty())
           continue;
-        for (auto &s : windows->push(std::move(scan))) {
+        const auto windowStart = std::chrono::steady_clock::now();
+        auto submaps = windows->push(std::move(scan));
+        const auto windowTime = std::chrono::duration<double, std::milli>(
+            std::chrono::steady_clock::now() - windowStart).count();
+        auto before = std::move(previous);
+        previous = input;
+        for (auto &s : submaps) {
+          const Time end = s.end;
+          const Pose graphPose = s.odom;
+          Pose localPose = input.local;
+          if (before && end != input.t) {
+            const double u = double(end - before->t) / (input.t - before->t);
+            localPose.translation() = (1 - u) * before->local.translation() + u * input.local.translation();
+            localPose.linear() = Eigen::Quaterniond(before->local.linear())
+                                     .slerp(u, Eigen::Quaterniond(input.local.linear())).toRotationMatrix();
+          }
           auto time = std::chrono::steady_clock::now();
           size_t count = s.frames.size();
-          if (healthPub) {
-            const auto info = geometryHealth(s);
+          const auto info = geometryHealth(s, slam->snapshot().config.sparsePlaneSupport);
+          {
             std::lock_guard<std::mutex> lock(mutex);
+            if (epoch != input.epoch || sourceVersion != input.version)
+              continue;
             geometry = info;
+            weakAxis = localPose.linear() * info.weakest;
+            weakWindows = info.degraded() ? weakWindows + 1 : 0;
+            // Continue evaluating incoming geometry so a pause can recover.
+            if (weakWindows >= 3) {
+              ++dropped;
+              continue;
+            }
           }
+          if (s.cloud.size() < 60)
+            continue;
           const size_t edgesBefore = slam->snapshot().edges.size();
           bool key = slam->process(std::move(s));
           auto &state = slam->snapshot();
@@ -296,14 +607,25 @@ class Adapter : public rclcpp::Node {
           auto dt = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - time);
           RCLCPP_INFO(get_logger(),
                       "v%lu scans=%zu key=%d nodes=%zu stable=%zu factors=%zu gaps=%zu backend=%.2fms "
-                      "key_corners=%d key_triangles=%d",
+                      "window_build=%.2fms key_corners=%d key_triangles=%d cloud_points=%zu "
+                      "range_bands=%zu/%zu/%zu/%zu range_dropped=%zu invalid_points=%zu",
                       state.version, count, key, state.nodes.size(), state.stable.size(),
-                      state.edges.size(), windows->gaps, dt.count(),
+                      state.edges.size(), windows->gaps, dt.count(), windowTime,
                       key ? int(state.nodes.back().features.keys.size()) : -1,
-                      key ? int(state.nodes.back().features.triangles.size()) : -1);
+                      key ? int(state.nodes.back().features.triangles.size()) : -1,
+                      std::accumulate(windows->bandPoints.begin(), windows->bandPoints.end(), size_t(0)),
+                      windows->bandPoints[0], windows->bandPoints[1], windows->bandPoints[2],
+                      windows->bandPoints[3], windows->clippedPoints, windows->invalidPoints);
           {
             std::lock_guard<std::mutex> lock(mutex);
-            correction = aligned;
+            if (input.epoch != epoch || input.version != sourceVersion)
+              continue;
+            mapAvailable = aligned.has_value();
+            if (aligned) {
+              seekingMap = false;
+              correction = mapFromLocal(*aligned, graphPose, localPose);
+              lastGlobal = {end, now().nanoseconds()};
+            }
           }
           if (key && slam->mappingProgress() && rclcpp::ok())
             mappingUpdate(state);
@@ -312,21 +634,44 @@ class Adapter : public rclcpp::Node {
         RCLCPP_ERROR(get_logger(), "backend: %s", e.what());
       }
   }
-  void publish(Time t, const Pose &p) {
+  static void fillPose(Odom &msg, const Pose &x) {
+    auto &v = msg.pose.pose.position;
+    auto &q = msg.pose.pose.orientation;
+    v.x = x.translation().x();
+    v.y = x.translation().y();
+    v.z = x.translation().z();
+    const Eigen::Quaterniond rot(x.linear());
+    q.x = rot.x();
+    q.y = rot.y();
+    q.z = rot.z();
+    q.w = rot.w();
+  }
+  static void fillTwist(Odom &msg, const State &x, const Vec &omega) {
+    const Vec velocity = x.pose.linear().transpose() * x.v;
+    auto &twist = msg.twist.twist;
+    twist.linear.x = velocity.x();
+    twist.linear.y = velocity.y();
+    twist.linear.z = velocity.z();
+    twist.angular.x = omega.x();
+    twist.angular.y = omega.y();
+    twist.angular.z = omega.z();
+  }
+  static void fillUncertainty(Odom &msg, const State &x, const Mat &parent) {
+    Eigen::Map<Mat6>(msg.pose.covariance.data()) = poseCovariance(x, parent);
+    Eigen::Map<Mat6>(msg.twist.covariance.data()) = twistCovariance(x);
+  }
+  void publish(Time t, const Pose &p, const Mat6 &noise = calibratedNoise()) {
+    std::optional<Pose> c;
+    const auto st = status(now().nanoseconds(), &c);
+    if (!st.localValid || (lastPublishedStamp && t <= *lastPublishedStamp))
+      return;
     Odom msg;
     msg.header.stamp = rclcpp::Time(t);
     msg.child_frame_id = "lixvo_body";
-    if (imuMode) {
-      const Vec velocity = p.linear().transpose() * filter.current().v;
-      const Vec omega = filter.angularVelocity();
-      auto &twist = msg.twist.twist;
-      twist.linear.x = velocity.x();
-      twist.linear.y = velocity.y();
-      twist.linear.z = velocity.z();
-      twist.angular.x = omega.x();
-      twist.angular.y = omega.y();
-      twist.angular.z = omega.z();
-    }
+    if (imuMode)
+      fillTwist(msg, filter.current(), filter.angularVelocity());
+    else
+      Eigen::Map<Mat6>(msg.twist.covariance.data()) = 1e6 * Mat6::Identity();
     auto send = [&](const Pose &x, const char *parent, const char *child) {
       geometry_msgs::msg::TransformStamped tr;
       msg.header.frame_id = parent;
@@ -344,35 +689,25 @@ class Adapter : public rclcpp::Node {
       q.w = rot.w();
       tf->sendTransform(tr);
     };
-    auto output = [&](const Pose &x, auto pub) {
-      auto &v = msg.pose.pose.position;
-      auto &q = msg.pose.pose.orientation;
-      v.x = x.translation().x();
-      v.y = x.translation().y();
-      v.z = x.translation().z();
-      Eigen::Quaterniond rot(x.linear());
-      q.x = rot.x();
-      q.y = rot.y();
-      q.z = rot.z();
-      q.w = rot.w();
+    auto output = [&](const Pose &x, const Mat &parent, auto pub) {
+      fillPose(msg, x);
+      if (imuMode)
+        fillUncertainty(msg, filter.current(), parent);
+      else {
+        Mat6 j = Mat6::Zero();
+        j.topLeftCorner<3, 3>() = parent;
+        j.bottomRightCorner<3, 3>() = x.linear();
+        Eigen::Map<Mat6>(msg.pose.covariance.data()) = j * noise * j.transpose();
+      }
       pub->publish(msg);
     };
     send(p, "odom", "lixvo_body");
-    output(p, local);
-    std::optional<Pose> c;
-    {
-      std::lock_guard<std::mutex> lock(mutex);
-      c = correction;
-    }
-    if (c) {
-      const Pose mapFromEskf =
-          graphUsesLocalOpt && localOptCorrection ? *c * *localOptCorrection : *c;
-      send(mapFromEskf, "map", "odom");
-      output(mapFromEskf * p, global);
-    }
-    if (localOptCorrection) {
-      msg.header.frame_id = "odom";
-      output(*localOptCorrection * p, localOptimized);
+    output(p, Mat::Identity(), local);
+    lastPublished = now().nanoseconds();
+    lastPublishedStamp = t;
+    if (st.globalValid && c) {
+      send(*c, "map", "odom");
+      output(*c * p, c->linear(), global);
     }
   }
   void fuse() {
@@ -393,12 +728,10 @@ class Adapter : public rclcpp::Node {
         initial.gyro = prev.gyro + u * (first->gyro - prev.gyro);
         initial.accel = prev.accel + u * (first->accel - prev.accel);
       }
-      filter.start(t, p, initial);
-      if (health) {
-        health->observe(now().nanoseconds(), t, p);
-        reportHealth();
-      }
-      poses[t] = p;
+      filter.start(t, p.pose, initial);
+      anchorTime = t;
+      imuLost = false;
+      observe(t, p, {}, true, &filter.current());
       future.erase(future.begin());
       started = true;
       for (auto &m : startup)
@@ -422,24 +755,11 @@ class Adapter : public rclcpp::Node {
       future.erase(future.begin());
       // Sample the IMU prediction at the observation stamp before ESKF
       // correction and replay. The latest propagated state may be much newer.
-      const auto prediction = health ? filter.at(t) : std::nullopt;
-      const bool accepted = filter.lio(t, p);
-      if (health) {
-        health->observe(now().nanoseconds(), t, p, prediction, accepted);
-        reportHealth();
-      }
-      if (accepted) {
-        const auto posterior = filter.stateAt(t);
-        Pose graphPose = posterior ? posterior->pose : p;
-        if (imuMode && posterior) {
-          if (auto optimized = localOptimizer.update(t, *posterior, p)) {
-            localOptCorrection = *optimized * posterior->pose.inverse();
-            graphPose = *optimized;
-          }
-        }
-        if (posterior)
-          poses[t] = graphUsesLocalOpt ? graphPose : posterior->pose;
-      } else
+      const auto prediction = filter.at(t);
+      const bool accepted = filter.lio(t, p.pose, p.noise);
+      const auto posterior = accepted ? filter.stateAt(t) : std::nullopt;
+      observe(t, p, prediction, accepted, posterior ? &*posterior : nullptr);
+      if (!accepted)
         RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 2000,
                              "rejected duplicate, stale, or discontinuous FAST-LIO pose");
     }
@@ -451,27 +771,52 @@ class Adapter : public rclcpp::Node {
     startup.clear();
     future.clear();
     pendingWheels.clear();
-    lastImuTime.reset();
-    localOptimizer = LocalOptimizer{};
-    localOptCorrection.reset();
+    imuLost = true;
+    health->timeout(now().nanoseconds(), "imu_gap");
+    loseTracking();
+    reportHealth();
     poses.clear();
     clouds.clear();
   }
   void onImu(const Inertial &m) {
     auto &g = m.angular_velocity;
     auto &a = m.linear_acceleration;
-    Imu sample{stamp(m.header), imuRotation * Vec(g.x, g.y, g.z), imuRotation * Vec(a.x, a.y, a.z)};
-    if (!sample.gyro.allFinite() || !sample.accel.allFinite())
+    Imu sample{stamp(m.header) + imuTimeOffset, imuRotation * Vec(g.x, g.y, g.z), imuRotation * Vec(a.x, a.y, a.z)};
+    if (!sample.gyro.allFinite() || !sample.accel.allFinite() ||
+        (lastImuTime && sample.t <= *lastImuTime)) {
+      ++imuDrops;
       return;
-    if (lastImuTime && sample.t <= *lastImuTime)
+    }
+    if (sample.t < 0)
       return;
+    if (monitorImu)
+      monitorImu->push(sample, true);
+    imuReceived = now().nanoseconds();
+    sensorTime = sample.t;
+    if (!imuLost && lastImuTime && sample.t - *lastImuTime > 30000000) {
+      ++imuDrops;
+      reset();
+    }
     if (lastImuTime && sample.t - *lastImuTime > 10000000)
       RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 2000,
                            "external IMU timestamp gap %.1f ms",
                            (sample.t - *lastImuTime) * 1e-6);
     lastImuTime = sample.t;
-    if (imuMode)
-      localOptimizer.addImu(sample);
+    if (optimizer)
+      optimizer->addImu(sample);
+    if (started && lastLio.age(sensorTime, *imuReceived) >= second && !lost) {
+      health->timeout(*imuReceived, "lio_timeout");
+      loseTracking();
+      reportHealth();
+    }
+    if (lost && started && anchorTime && sample.t - *anchorTime >= second &&
+        lastLio.age(sensorTime, *imuReceived) >= second) {
+      // Unconstrained IMU drift may exceed the hard innovation gate after a long outage.
+      // Require a fresh bracket and the normal consecutive LIO checks to restart.
+      started = false;
+      startup.clear();
+      pendingWheels.clear();
+    }
     if (!started) {
       if (!startup.empty() && startup.back().t >= sample.t)
         return;
@@ -487,6 +832,7 @@ class Adapter : public rclcpp::Node {
     fuse();
     if (started)
       publish(filter.current().t, filter.current().pose);
+    collect(*imuReceived);
   }
   void onOdom(const Odom &msg) {
     if (msg.child_frame_id != "body") {
@@ -508,20 +854,51 @@ class Adapter : public rclcpp::Node {
     x.translation() = lioToBody * x.translation();
     x.linear() = lioToBody * q.normalized().toRotationMatrix() * lioToBody.transpose();
     x.translation() += x.linear() * imuOffset - imuOffset;
-    Time t = stamp(msg.header);
+    const Time t = stamp(msg.header);
+    const Time received = now().nanoseconds();
+    if ((lastLio.stamp && t <= *lastLio.stamp) || future.count(t)) {
+      invalidOdom();
+      return;
+    }
+    const auto noise = useCovariance ? measurementNoise(Eigen::Map<const Mat6>(msg.pose.covariance.data()),
+                                                        lioToBody, x.linear(), imuOffset) : std::nullopt;
+    Observation obs{x, noise.value_or(calibratedNoise()), received, noise.has_value()};
+    if (weakVariance > 0) {
+      std::lock_guard<std::mutex> lock(mutex);
+      if (geometry && geometry->degraded() && t >= geometry->stamp && t - geometry->stamp < second)
+        obs.noise.topLeftCorner<3, 3>() += weakVariance * weakAxis * weakAxis.transpose();
+    }
     if (!imuMode) {
-      if (health) {
-        health->observe(now().nanoseconds(), t, x);
-        reportHealth();
-      }
-      poses[t] = x;
+      sensorTime = t;
+      started = true;
+      observe(t, obs, {}, true, nullptr);
       pair();
-      publish(t, x);
+      if (lastLio.stamp == t)
+        publish(t, x, obs.noise);
     } else {
-      future[t] = x;
-      if (future.size() > 32)
+      future.emplace(t, obs);
+      if (future.size() > 32) {
         future.erase(future.begin());
+        ++unmatched;
+      }
       fuse();
+    }
+  }
+  void tick() {
+    const auto n = now().nanoseconds();
+    health->poll(n);
+    if (imuMode && !imuLost && imuReceived && n - *imuReceived > 250000000)
+      reset();
+    if (health->status().level == FrontendHealth::Level::Lost)
+      loseTracking();
+    collect(n);
+    pair();
+    if (!lastStatus || n - lastStatus >= 50000000 || n < lastStatus) {
+      reportStatus(n);
+    }
+    if (!lastHealth || n - lastHealth >= 200000000 || n < lastHealth) {
+      lastHealth = n;
+      reportHealth(true);
     }
   }
 
@@ -536,9 +913,13 @@ public:
                 Eigen::AngleAxisd(rpy[0] * rad, Vec::UnitX());
     Config c;
     WindowConfig w;
-    SlamOptions runtime;
     runtime.localIcpRegularization = declare_parameter("local_icp_regularization", false);
     runtime.btcCoarseRegistration = declare_parameter("btc_coarse_registration", false);
+    runtime.btcCoarseMapping = declare_parameter("btc_coarse_mapping", true);
+    runtime.btcCoarseQuery = declare_parameter("btc_coarse_query", true);
+    runtime.coarseMappingAgreement = declare_parameter("btc_coarse_mapping_agreement_m", .25);
+    runtime.loopSupportScale = declare_parameter("loop_support_scale", 1.);
+    runtime.loopDirectionScale = declare_parameter("loop_direction_scale", 1.);
     runtime.loopAdaptiveCovariance = declare_parameter("loop_adaptive_covariance", false);
     runtime.loopLongBaselineGuard = declare_parameter("loop_long_baseline_guard", false);
     const bool monitor = declare_parameter("frontend_health", false);
@@ -548,6 +929,18 @@ public:
     w.path = declare_parameter("max_path_m", w.path);
     w.turn = declare_parameter("max_turn_rad", w.turn);
     w.voxel = declare_parameter("voxel_m", w.voxel);
+    w.range.maxRange = declare_parameter("pointcloud_max_range_m", w.range.maxRange);
+    w.range.layered = declare_parameter("range_adaptive_voxel", w.range.layered);
+    auto breaks = declare_parameter<std::vector<double>>(
+        "range_breakpoints_m", {5., 12., 25.});
+    auto scales = declare_parameter<std::vector<double>>(
+        "range_voxel_scale", {1., 2., 4., 6.});
+    if (breaks.size() != 3 || scales.size() != 4)
+      throw std::invalid_argument("range_breakpoints_m needs 3 values, range_voxel_scale needs 4");
+    std::copy(breaks.begin(), breaks.end(), w.range.breaks.begin());
+    std::copy(scales.begin(), scales.end(), w.range.voxelScale.begin());
+    w.range.validate(w.voxel);
+    c.sparsePlaneSupport = w.range.layered;
     c.legacy = declare_parameter("legacy_features", false);
 #if !LIXVO_HAS_RESTRICTED_DESCRIPTORS
     if (!c.legacy)
@@ -602,9 +995,11 @@ public:
       old.config.btcAdaptiveCorners = c.btcAdaptiveCorners;
       old.config.btcPostIcpInliers = c.btcPostIcpInliers;
       w = old.windows;
+      RCLCPP_INFO(get_logger(),
+                  "Using saved map range/window/SC++ settings; live range parameters are overridden");
       if (!old.config.loops)
         throw std::runtime_error("cannot localize with loops disabled");
-      Relocalization options;
+      auto &options = relocation;
       options.radius = declare_parameter("relocalization_radius_m", options.radius);
       options.yawTolerance = declare_parameter("relocalization_yaw_deg", 45.) * rad;
       auto seed = declare_parameter<std::vector<double>>("map_from_odom_xyyaw_deg", std::vector<double>{});
@@ -619,7 +1014,8 @@ public:
                     seed[0], seed[1], seed[2]);
       }
       slam = std::make_unique<Slam>(std::move(old), options, runtime);
-      awaitingRelocalization = true;
+      awaitingRelocalization = hasPrior = seekingMap = true;
+      priorPath = path;
       RCLCPP_INFO(get_logger(), "RELOCALIZATION_SEARCH map=%s nodes=%zu factors=%zu mode=%s",
                   path.c_str(), slam->snapshot().nodes.size(), slam->snapshot().edges.size(),
                   options.mapFromOdom ? "odom_aided" : "blind");
@@ -651,23 +1047,41 @@ public:
     if (!slam->snapshot().config.legacy)
       RCLCPP_INFO(get_logger(), "btc_adaptive_corners=%d btc_post_icp_inliers=%d",
                   c.btcAdaptiveCorners, c.btcPostIcpInliers);
-    if (runtime.btcCoarseRegistration && slam->snapshot().config.legacy)
+    const bool coarse = runtime.coarseEnabled(hasPrior);
+    if (coarse && slam->snapshot().config.legacy)
       RCLCPP_WARN(get_logger(), "BTC coarse registration unavailable with legacy features");
     RCLCPP_INFO(get_logger(), "local_icp_regularization=%d btc_coarse_registration=%d frontend_health=%d",
-                runtime.localIcpRegularization, runtime.btcCoarseRegistration && !slam->snapshot().config.legacy,
+                runtime.localIcpRegularization, coarse && !slam->snapshot().config.legacy,
                 monitor);
+    RCLCPP_INFO(get_logger(), "btc_coarse_mapping=%d btc_coarse_query=%d agreement_m=%.4g session=%s",
+                runtime.btcCoarseMapping, runtime.btcCoarseQuery, runtime.coarseMappingAgreement, hasPrior ? "query" : "mapping");
+    RCLCPP_INFO(get_logger(), "loop_support_scale=%.4g loop_direction_scale=%.4g",
+                runtime.loopSupportScale, runtime.loopDirectionScale);
     RCLCPP_INFO(get_logger(), "loop_adaptive_covariance=%d loop_long_baseline_guard=%d",
                 runtime.loopAdaptiveCovariance && !slam->snapshot().config.legacy,
                 runtime.loopLongBaselineGuard);
-    if (monitor) {
-      health.emplace(now().nanoseconds());
+    health.emplace(now().nanoseconds());
+    if (monitor)
       healthPub = create_publisher<Diagnostics>("lixvo/frontend_health", 10);
-      healthTimer = create_wall_timer(std::chrono::milliseconds(200), [this] {
-        health->poll(now().nanoseconds());
-        reportHealth(true);
-      });
-    }
+    statusPub = create_publisher<Diagnostics>("lixvo/status", 10);
+    healthTimer = create_wall_timer(std::chrono::milliseconds(5), [this] { tick(); });
     windows = std::make_unique<Windows>(w);
+    const auto &context = slam->snapshot().config.context;
+    RCLCPP_INFO(get_logger(),
+                "CLOUD_RANGE max_m=%.2f layered=%d sparse_planes=%d breaks_m=%.2f/%.2f/%.2f "
+                "voxels_m=%.3f/%.3f/%.3f/%.3f sc_range_m=%.2f sc_grid=%dx%d/%dx%d",
+                w.range.maxRange, w.range.layered, slam->snapshot().config.sparsePlaneSupport,
+                w.range.breaks[0], w.range.breaks[1],
+                w.range.breaks[2], w.voxel * w.range.voxelScale[0],
+                w.voxel * w.range.voxelScale[1], w.voxel * w.range.voxelScale[2],
+                w.voxel * w.range.voxelScale[3], context.range, context.rings, context.sectors,
+                context.longitudinal, context.lateral);
+    if (slam->snapshot().config.legacy)
+      RCLCPP_WARN(get_logger(), "Legacy place descriptors keep their fixed 12m support");
+    else if (context.range < w.range.maxRange)
+      RCLCPP_WARN(get_logger(),
+                  "SC++ range is below cloud range; distant polar returns share the last ring "
+                  "and Cartesian context clips outside its square");
     tf = std::make_unique<tf2_ros::TransformBroadcaster>(*this);
     local = create_publisher<Odom>("lixvo/odom", 10);
     global = create_publisher<Odom>("lixvo/global", 10);
@@ -691,12 +1105,31 @@ public:
           pair();
         });
     imuMode = declare_parameter("use_external_imu", false);
+    const bool enableOptimizer = declare_parameter("enable_local_optimizer", imuMode);
+    useCovariance = declare_parameter("use_lio_covariance", false);
+    weakVariance = declare_parameter("weak_direction_variance_m2", .01);
+    gate.maxPosition = declare_parameter("opt_max_jump_m", .15);
+    gate.maxRotation = declare_parameter("opt_max_jump_rad", .08);
+    const auto required = declare_parameter<int>("opt_recovery_count", 3);
+    optWait = declare_parameter<int>("opt_wait_ms", 60) * 1000000LL;
+    gate.maxAge = declare_parameter<int>("opt_max_age_ms", 300) * 1000000LL;
+    globalTimeout = declare_parameter<int>("global_timeout_ms", 2000) * 1000000LL;
+    alignmentTimeout = declare_parameter<int>("alignment_timeout_ms", 60000) * 1000000LL;
+    if (required < 1 || required > 100 || optWait <= 0 || gate.maxAge < optWait ||
+        globalTimeout <= 0 || alignmentTimeout <= 0 || !(weakVariance >= 0 && weakVariance <= 100) ||
+        !(gate.maxPosition > 0 && gate.maxPosition <= 1 && gate.maxRotation > 0 && gate.maxRotation <= .44))
+      throw std::invalid_argument("invalid optimizer or localization thresholds");
+    gate.required = required;
     graphOdomSource = declare_parameter<std::string>("global_odom_source", "eskf");
     if (graphOdomSource != "eskf" && graphOdomSource != "local_opt")
       throw std::invalid_argument("global_odom_source must be 'eskf' or 'local_opt'");
     graphUsesLocalOpt = graphOdomSource == "local_opt";
     if (graphUsesLocalOpt && !imuMode)
       throw std::invalid_argument("global_odom_source=local_opt requires use_external_imu=true");
+    if (graphUsesLocalOpt && !enableOptimizer)
+      throw std::invalid_argument("global_odom_source=local_opt requires enable_local_optimizer=true");
+    if (imuMode && enableOptimizer)
+      optimizer = std::make_unique<AsyncOptimizer>([this] { return now().nanoseconds(); });
     auto offset = [this](const std::string &name) -> Vec {
       auto v = declare_parameter<std::vector<double>>(name, {0., 0., 0.});
       if (v.size() != 3 || !Eigen::Map<const Vec>(v.data()).allFinite())
@@ -705,6 +1138,24 @@ public:
     };
     if (imuMode) {
       imuOffset = offset("lio_to_external_imu_m");
+      imuTimeOffset = declare_parameter<int>("external_imu_offset_us", 0) * 1000LL;
+      if (declare_parameter("monitor_dual_imu", false)) {
+        auto &monitor = monitorImu.emplace();
+        monitor.lever = imuOffset;
+        monitor.gyroLimit = declare_parameter("imu_gyro_limit_rad_s", 0.);
+        monitor.accelLimit = declare_parameter("imu_accel_limit_m_s2", 0.);
+        monitor.vibrationThreshold = declare_parameter("imu_accel_step_m_s2", 5.);
+        const double scale = declare_parameter("internal_accel_scale", 1.);
+        if (!(scale > 0 && scale <= 100. && monitor.gyroLimit >= 0 && monitor.accelLimit >= 0 &&
+              monitor.vibrationThreshold > 0))
+          throw std::invalid_argument("invalid dual IMU calibration");
+        internalImuSub = create_subscription<Inertial>(
+            "/livox/imu", rclcpp::SensorDataQoS().keep_last(100), [this, scale](Inertial::ConstSharedPtr m) {
+              const auto &g = m->angular_velocity, &a = m->linear_acceleration;
+              monitorImu->push({stamp(m->header), lioToBody * Vec(g.x, g.y, g.z),
+                                scale * lioToBody * Vec(a.x, a.y, a.z)}, false);
+            });
+      }
       auto r = declare_parameter<std::vector<double>>("imu_to_body", {1, 0, 0, 0, 1, 0, 0, 0, 1});
       if (r.size() != 9)
         throw std::invalid_argument("imu_to_body expects 9 values");
@@ -717,6 +1168,12 @@ public:
     const bool useWheels = declare_parameter("use_wheels", false);
     if (useWheels) {
       wheelOffset = offset("imu_to_wheel_origin_m");
+      wheelTimeOffset = declare_parameter<int>("wheel_offset_us", 0) * 1000LL;
+      wheelNames = declare_parameter<std::vector<std::string>>("wheel_names", std::vector<std::string>{});
+      if (!wheelNames.empty() && (wheelNames.size() != 3 || wheelNames[0] == wheelNames[1] ||
+          wheelNames[1] == wheelNames[2] || wheelNames[0] == wheelNames[2] ||
+          std::any_of(wheelNames.begin(), wheelNames.end(), [](const auto &n) { return n.empty(); })))
+        throw std::invalid_argument("wheel_names requires three different joint names");
       auto g = declare_parameter<std::vector<double>>("wheel_geometry", std::vector<double>{});
       auto r = declare_parameter<std::vector<double>>("wheel_radii", std::vector<double>{});
       wheelNoise = declare_parameter("wheel_sigma", .05);
@@ -728,12 +1185,19 @@ public:
           wheelGeometry.fullPivLu().rcond() < 1e-4 || !radii.allFinite() || !(radii.array() > 0).all() ||
           !std::isfinite(wheelNoise) || !(wheelNoise > 0))
         throw std::invalid_argument("invalid wheel calibration");
+      RCLCPP_INFO(get_logger(), "wheel geometry reciprocal condition %.6g, input rad/s",
+                  wheelGeometry.fullPivLu().rcond());
       wheelSub = create_subscription<Wheels>("/wheel_states", 32, [this](Wheels::ConstSharedPtr m) {
-        if (!started || m->velocity.size() != 3)
+        if (!started)
           return;
+        if (m->velocity.size() != 3 || (!wheelNames.empty() && m->name != wheelNames)) {
+          ++invalidWheel;
+          return;
+        }
         Vec speed = radii.cwiseProduct(Eigen::Map<const Vec>(m->velocity.data()));
-        const Time t = stamp(m->header);
+        const Time t = stamp(m->header) + wheelTimeOffset;
         if (!speed.allFinite() || t > filter.current().t + 100000000 || pendingWheels.size() >= 64) {
+          ++invalidWheel;
           RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 2000,
                                "invalid or unsynchronized wheel sample");
           return;
@@ -745,16 +1209,26 @@ public:
     RCLCPP_INFO(get_logger(), "Local odom: %s, wheels=%d | global: GTSAM iSAM2 Pose3, source=%s",
                 imuMode ? "ESKF (M-G365 + FAST-LIO2)" : "FAST-LIO2", useWheels,
                 graphOdomSource.c_str());
-    if (imuMode)
+    if (optimizer)
       RCLCPP_INFO(get_logger(),
                   "Additional local fusion: 2s GTSAM fixed-lag IMU preintegration with "
                   "Schur covariance marginalization; ESKF remains on /lixvo/odom");
+    writer = std::make_unique<SnapshotWriter>([this](const std::string &path, const std::string &error) {
+      if (path == savePath) {
+        std::lock_guard<std::mutex> lock(mutex);
+        saving = false;
+      }
+      if (error.empty())
+        RCLCPP_INFO(get_logger(), "saved %s", path.c_str());
+      else
+        RCLCPP_ERROR(get_logger(), "map save %s: %s", path.c_str(), error.c_str());
+    });
     saveService = create_service<Trigger>(
         "lixvo/save", [this](Trigger::Request::SharedPtr, Trigger::Response::SharedPtr res) {
           std::lock_guard<std::mutex> lock(mutex);
-          res->success = correction.has_value() && !save;
+          res->success = mapAvailable && !saving;
           if (res->success) {
-            save = true;
+            save = saving = true;
             ready.notify_one();
             res->message = "queued: " + savePath;
           } else
@@ -769,15 +1243,15 @@ public:
       ready.notify_one();
     }
     backend.join();
+    optimizer.reset();
     if (saveOnExit && slam->correction()) {
       try {
-        slam->snapshot().save(savePath);
-        RCLCPP_INFO(get_logger(), "saved full online graph snapshot %s (%zu nodes, %zu factors)",
-                    savePath.c_str(), slam->snapshot().nodes.size(), slam->snapshot().edges.size());
+        writer->submit(savePath, slam->snapshot(), true);
       } catch (const std::exception &e) {
         RCLCPP_ERROR(get_logger(), "map save on exit: %s", e.what());
       }
     }
+    writer.reset();
   }
 };
 } // namespace lixvo

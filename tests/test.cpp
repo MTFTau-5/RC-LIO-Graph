@@ -310,6 +310,28 @@ void loopCovariance() {
   CHECK(e.z.isApprox(z) && e.position == original.position && e.rotation == original.rotation);
 
   e = original;
+  SlamOptions scaled = both;
+  scaled.loopSupportScale = .25;
+  scaled.loopDirectionScale = 4.;
+  const auto scaledNoise = adjustLoopCovariance(e, query, weak, cfg, scaled);
+  CHECK((e.covariance - raw).isApprox(.25 * expected + 4. * directional));
+  CHECK(scaledNoise.supportVariance == .4375 && std::abs(scaledNoise.directionVariance - 3.) < 1e-10);
+  CHECK(e.covariance.llt().info() == Eigen::Success);
+  e = original;
+  scaled.loopSupportScale = scaled.loopDirectionScale = 0.;
+  adjustLoopCovariance(e, query, weak, cfg, scaled);
+  CHECK(e.covariance == raw);
+  for (double bad : {-1., 101., std::numeric_limits<double>::quiet_NaN()}) {
+    scaled.loopSupportScale = bad;
+    bool rejected = false;
+    try { scaled.validate(); } catch (const std::invalid_argument &) { rejected = true; }
+    CHECK(rejected);
+  }
+  scaled.loopSupportScale = 1.;
+  scaled.coarseMappingAgreement = .26;
+  bool rejected = false;
+  try { scaled.validate(); } catch (const std::invalid_argument &) { rejected = true; }
+  CHECK(rejected);
   e.loop = false;
   adjustLoopCovariance(e, query, weak, cfg, both);
   CHECK(e.covariance == raw);
@@ -425,16 +447,26 @@ void coarseRecovery() {
   old.nodes.front().features.triangles.clear();
   Relocalization prior{pose(1., 0, .17)};
   Slam baseline(old, prior);
-  Slam recovery(old, prior, SlamOptions{false, true});
+  SlamOptions split{false, true};
+  split.btcCoarseMapping = false;
+  CHECK(!split.coarseEnabled(false) && split.coarseEnabled(true));
+  Slam recovery(old, prior, split);
+  split.btcCoarseQuery = false;
+  Slam blocked(old, prior, split);
+  split.btcCoarseMapping = true;
+  CHECK(split.coarseEnabled(false) && !split.coarseEnabled(true));
+  split.btcCoarseRegistration = false;
+  CHECK(!split.coarseEnabled(false) && !split.coarseEnabled(true));
   Slam mirrored(old, Relocalization{pose(0., 0, M_PI)}, SlamOptions{false, true});
   Slam blind(old, {}, SlamOptions{false, true});
-  for (auto *s : {&baseline, &recovery, &mirrored, &blind}) {
+  for (auto *s : {&baseline, &recovery, &mirrored, &blind, &blocked}) {
     s->process(scan(second));
     CHECK(!s->correction());
     s->process(scan(2 * second));
   }
   CHECK(!baseline.correction() && !baseline.coarseStats().attempts);
   CHECK(!blind.correction() && !blind.coarseStats().attempts);
+  CHECK(!blocked.correction() && !blocked.coarseStats().attempts);
   CHECK(!mirrored.correction() && mirrored.coarseStats().seeds);
   CHECK(recovery.correction() && recovery.correction()->translation().norm() < .04);
   CHECK(recovery.coarseStats().confirmed && recovery.snapshot().edges.back().loop);

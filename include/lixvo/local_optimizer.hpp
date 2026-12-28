@@ -20,6 +20,7 @@ class LocalOptimizer {
     Vec gyroBias;
     Vec accelBias;
     Pose lio;
+    Mat6 noise;
     std::optional<gtsam::PreintegratedCombinedMeasurements> fromPrevious;
   };
 
@@ -41,7 +42,8 @@ class LocalOptimizer {
 public:
   explicit LocalOptimizer(Time window = 2 * second);
   void addImu(const Imu &);
-  std::optional<Pose> update(Time, const State &, const Pose &lio);
+  std::optional<Pose> update(Time, const State &, const Pose &lio,
+                             const Mat6 &noise = calibratedNoise(), State *estimate = nullptr);
   size_t size() const { return frames.size(); }
 };
 

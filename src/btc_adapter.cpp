@@ -73,7 +73,7 @@ void prioritize(std::vector<BinaryDescriptor> &keys, const sc::Image &pc, const 
 }
 void selectCorners(std::vector<BinaryDescriptor> &keys, BtcDescManager &manager,
                    const pcl::PointCloud<pcl::PointXYZI>::Ptr &input,
-                   const sc::Image &pc, const Config &c) {
+                   const sc::Image &pc, const Config &c, size_t *strong) {
   std::vector<BinaryDescriptor> reserve;
   if (c.btcAdaptiveCorners) {
     auto firstWeak = std::stable_partition(keys.begin(), keys.end(), [&](const auto &k) {
@@ -84,6 +84,8 @@ void selectCorners(std::vector<BinaryDescriptor> &keys, BtcDescManager &manager,
   }
   if (c.roi)
     prioritize(keys, pc, c);
+  if (strong)
+    *strong = keys.size();
   // A large reserve can displace repeatable native triangles in the fixed
   // triangle budget. This target never truncates stronger native features.
   const size_t target = std::min(24, c.keys);
@@ -107,7 +109,9 @@ void selectCorners(std::vector<BinaryDescriptor> &keys, BtcDescManager &manager,
   }
 }
 } // namespace
-Features extract(const Submap &s, const Config &c) {
+Features extract(const Submap &s, const Config &c, size_t *strong) {
+  if (strong)
+    *strong = 0;
   if (c.legacy)
     return legacyExtract(s, c);
   Features f;
@@ -116,7 +120,9 @@ Features extract(const Submap &s, const Config &c) {
   Cloud leveled;
   auto input = pcl::make_shared<pcl::PointCloud<pcl::PointXYZI>>();
   for (const Vec &v : s.cloud) {
-    if (!v.allFinite() || v.squaredNorm() > 13. * 13.)
+    // Windows has already applied the scan-frame range gate. Do not crop
+    // again about the moving submap origin or discard distant structures.
+    if (!v.allFinite())
       continue;
     Vec p = level * v;
     leveled.push_back(p);
@@ -128,7 +134,7 @@ Features extract(const Submap &s, const Config &c) {
   auto params = parameters(c);
   BtcDescManager manager(params);
   manager.select_corners = [&](auto &keys) {
-    selectCorners(keys, manager, input, f.context.pc.front(), c);
+    selectCorners(keys, manager, input, f.context.pc.front(), c, strong);
   };
   std::vector<BTC> native;
   manager.GenerateBtcDescs(input, 0, native);

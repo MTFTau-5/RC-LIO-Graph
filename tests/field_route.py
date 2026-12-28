@@ -10,6 +10,7 @@ RUNS = {
     'north':   (2, 1, 4.48, -5.15, 3.60, 1.18),
     'south':   (0, -1, 4.74, -5.16, 3.80, 1.28),
     'east':    (1, 1, 4.79, -5.06, 3.66, 1.36),
+    'holdout': (1, -1, 4.52, -5.14, 3.75, 1.14),
     'west':    (3, -1, 4.42, -5.07, 3.77, 1.00),
 }
 
@@ -22,6 +23,8 @@ def layout(name):
     lengths = [2*a, 2*b, 2*a, 2*b]
     bend = np.pi*r/2
     phase = sum(lengths[:side]) + side*bend + lengths[side]/2
+    if name == 'holdout':
+        phase += 2.8
     return starts, lengths, bend, sum(lengths)+4*bend, phase, direction
 
 

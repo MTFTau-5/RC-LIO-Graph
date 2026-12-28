@@ -2,28 +2,61 @@ lixvo:
   ros__parameters:
     # 默认融合外置 M-G365 与 FAST-LIO2，同时运行 ESKF 和局部固定时滞优化。
     use_external_imu: true
+    enable_local_optimizer: true # 无外置 IMU 时不创建工作线程。低负载模式同时选 eskf 和 false
+    opt_recovery_count: 3
+    opt_max_jump_m: 0.15
+    opt_max_jump_rad: 0.08
+    opt_wait_ms: 60              # 仅限制图输入等待，局部输出不等待优化器
+    opt_max_age_ms: 300
+    global_timeout_ms: 2000
+    alignment_timeout_ms: 60000
+    use_lio_covariance: false    # 仅在确认 ROS 固定轴、米和弧度约定后开启
+    weak_direction_variance_m2: 0.01
     use_wheels: false             # 当前不接码盘，接入并配置轮系参数后再开启
     global_odom_source: local_opt # 全局图输入可选 local_opt、eskf，前者需要开启外置 IMU
     # 各算法开关可独立关闭，驾驶脚本支持对应的 --no-* 参数。
     local_icp_regularization: true  # 给新局部 ICP 因子的归一化协方差加单位阵，限制约束强度
     btc_coarse_registration: true   # 常规配准失败后，尝试 BTC 角点独立粗配准
+    btc_coarse_mapping: true       # 从空图建图时允许双角点恢复，受上述总开关控制
+    btc_coarse_query: true         # 加载已有地图的会话允许双角点恢复
+    btc_coarse_mapping_agreement_m: 0.07  # 建图两窗有任一粗配准时的平移一致性门限，其他情况仍为 0.25 m
     btc_adaptive_corners: true      # 角点不足时补充重力对齐投影角点与弱角点
     btc_post_icp_inliers: true      # 正反向 ICP 收敛后重新计算一对一 BTC 内点及分布
     loop_adaptive_covariance: true  # 双向角点支持不足时降低回环的水平平移和偏航权重
     loop_long_baseline_guard: true  # 长基线且方向强耦合时降低横向平移和偏航权重
+    loop_support_scale: 1.0        # 弱角点支持附加方差倍率，只作用于新回环
+    loop_direction_scale: 1.0      # 长基线方向附加方差倍率，只作用于新回环
     frontend_health: true          # 监测 FAST-LIO2 时序、更新前创新和窗口几何，发布诊断
     # 雷达内置 IMU 到车体的安装旋转，顺序为横滚、俯仰、偏航，单位为度。
     # 当前场地模型为雷达向前斜朝上安装，需结合安装坐标轴解释这些角度。
     lio_mount_rpy_deg: [45.0, 0.0, 90.0]
     # 外置 IMU 到车体的旋转矩阵，按行展开，以下示例仅适用于两者轴向一致。
     # imu_to_body: [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]
+    # 时间补偿加在对应测量时间戳上。安装偏移使用车体坐标，向量指向目标传感器或轮系原点。
+    # external_imu_offset_us: 0
+    # wheel_offset_us: 0
+    # lio_to_external_imu_m: [0.0, 0.0, 0.0]
+    # imu_to_wheel_origin_m: [0.0, 0.0, 0.0]
+    # wheel_names: [left, right, lateral]  # 与 JointState 的速度顺序一致时才接收
+    # monitor_dual_imu: true       # 仅比较两颗 IMU，内置 IMU 不参与外层传播
+    # internal_accel_scale: 1.0    # 原始加速度单位是 g 时改为 9.80665
+    # imu_gyro_limit_rad_s: 0.0    # 按实际硬件量程填写，0 表示不计饱和事件
+    # imu_accel_limit_m_s2: 0.0
+    # imu_accel_step_m_s2: 5.0
     # 点云积分窗口，扫描按窗口末端里程计补偿，运动过大时缩短窗口。
     window_ms: 900                # 窗口最大时长，毫秒
     hop_ms: 300                   # 相邻窗口输出步长，毫秒
     max_gap_ms: 180               # 超过此扫描间隔则清空窗口，毫秒
     max_path_m: 3.0               # 单窗口累计平移上限，米
     max_turn_rad: 1.05            # 单窗口累计转角上限，弧度
-    voxel_m: 0.07                 # 积分点云降采样体素，米
+    voxel_m: 0.07                 # 积分点云基础体素，米；关闭分层时全距离使用此值
+    # 按单帧去畸变点云到内置 IMU 原点的三维距离裁剪，安装旋转和外置 IMU 杆臂不改变此判据。
+    pointcloud_max_range_m: 13.0  # 小场地保留原量程；有外围结构时叠加 range25.yaml 使用 25 米
+    range_adaptive_voxel: false   # 小场地保留均匀采样；range25.yaml 开启分层及稀疏平面支持
+    range_breakpoints_m: [5.0, 12.0, 25.0] # 四个距离层的分界，等于分界时划入更远一层
+    range_voxel_scale: [1.0, 2.0, 4.0, 6.0] # 乘以 voxel_m，得到 0.07/0.14/0.28/0.42 米
+    # 扩距时同步检查 SC++ 范围与分区，前端和仿真雷达也需提供相应回波。
+    # 当前后端只使用 XYZ，尚无可靠的回波质量筛选；加载旧地图时沿用快照的范围和采样配置。
     key_distance_m: 0.30          # 新关键帧平移门限，米
     key_turn_rad: 0.35            # 新关键帧转角门限，弧度
     # 默认使用 BTC 与 SC++；仅在 WITH_RESTRICTED_DESCRIPTORS=OFF 构建时设为 true。
@@ -35,12 +68,12 @@ lixvo:
     btc_neighbors: 10            # 每个角点用于构造三角形的近邻数量
     # SC++ 地点描述与候选检索参数。
     sc_height_m: 1.9             # 生成高度描述时添加的高度偏移，米
-    sc_range_m: 12.0             # 描述图的空间范围参数，米
+    sc_range_m: 12.0             # 极坐标半径与笛卡尔半宽，米；扩距配置见 range25.yaml
     sc_voxel_m: 0.15             # 描述图输入点云降采样体素，米
-    sc_rings: 12                 # 极坐标描述的径向分区数
+    sc_rings: 12                 # 极坐标径向分区数，当前每圈约 1 米
     sc_sectors: 48               # 极坐标描述的角向分区数
-    sc_longitudinal: 24          # 笛卡尔描述的纵向分区数
-    sc_lateral: 24               # 笛卡尔描述的横向分区数
+    sc_longitudinal: 24          # 笛卡尔纵向分区数，当前每格约 1 米
+    sc_lateral: 24               # 笛卡尔横向分区数，当前每格约 1 米
     sc_copies: 3                 # 极坐标描述的位置增强副本数量
     sc_shift_m: 1.0              # 位置增强副本的平移量，米
     sc_count_key: false          # 是否用非空单元数量生成检索键，关闭时使用均值

@@ -2,7 +2,7 @@
 
 **rc-lio-graph: Small-field LiDAR mapping and relocalization**
 
-[中文 README / Chinese documentation](README.zh-CN.md)
+[中文 README / Chinese documentation](README.zh-CN.md) · [Latest 11-minute drive](docs/drive_20261228.md) · [V1.5 modes, recovery and validation (Chinese)](docs/v15.md)
 
 rc-lio-graph is a ROS 2 Jazzy project for Livox MID-360 online mapping and map-based relocalization. It combines the official FAST-LIO2 frontend, an optional 15-state ESKF with a parallel fixed-lag GTSAM IMU preintegration smoother, BTC + Scan Context++ place recognition, geometric verification, and a GTSAM iSAM2 Pose3 backend. The repository also includes a keyboard-driven MuJoCo + RViz2 simulator and the RC 2027 field assets needed to reproduce the demo.
 
@@ -84,11 +84,139 @@ ros2 topic hz /livox/imu
 ros2 topic hz /mg365/imu
 ros2 topic hz /lixvo/local_opt
 ros2 topic echo /lixvo/frontend_health --once
+ros2 topic echo /lixvo/status --once
 ros2 bag record /livox/lidar /livox/imu /mg365/imu /Odometry \
-  /lixvo/odom /lixvo/local_opt /lixvo/global /lixvo/frontend_health
+  /cloud_registered_body /lixvo/odom /lixvo/local_opt /lixvo/global /lixvo/frontend_health /lixvo/status
 ```
 
 After mapping, request a snapshot with `ros2 service call /lixvo/save std_srvs/srv/Trigger '{}'`. Wait for the node to print `saved` and the full path before shutdown. On the next launch, add `load_map:="$PWD/robot.map"` and choose a separate `save_path`. The published accuracy figures come from simulation. Use an independent reference trajectory to measure accuracy on the robot.
+
+## Configurable cloud range
+
+Cloud range is now configurable. The optional `config/range25.yaml` profile uses a 25 m backend range and distance-dependent voxel sizes of 0.07 / 0.14 / 0.28 / 0.42 m at 5 / 12 / 25 m boundaries. BTC consumes the full sampled submap. SC++ uses a 25 m extent with approximately 1 m grid spacing. Sparse ICP plane cells can gather neighboring support while keeping the existing geometric acceptance checks. ESKF and Local Opt remain available.
+
+The small-field default retains 13 m returns and uniform sampling because the wider profile increased XY RMSE on all four replayed routes using the existing 13 m input data. Enable the wider profile with `bash tools/drive.sh --map online --lidar-range 25 --params-file config/range25.yaml`. Use `--no-range-adaptive-voxel` for a uniform-sampling comparison. Loaded maps keep their saved sampling and descriptor settings. The wider profile excludes returns beyond 25 m because the current backend has no calibrated return-quality filter.
+
+See [the range review and validation guide](docs/range_sampling.md) for the full replay comparison. The historical accuracy tables below continue to describe their original runs.
+
+### Startup commands for each range profile
+
+[中文启动命令、默认不分层的原因与参数说明](README.zh-CN.md#不同距离配置的完整启动命令)
+
+Run one command at a time from the project root. The examples explicitly use `--map online` to create a new map, run ESKF and Local Opt, feed Local Opt poses to the global graph, and leave wheel odometry disabled. The driving script loads the ROS environment itself. Append `--root "$PWD/handoff/assets"` to use the bundled simulator assets.
+
+**Layered sampling is disabled by default.** Running `bash tools/drive.sh` without arguments selects the existing `ring` map. Keep `--map online` when comparing mapping configurations.
+
+| Profile | Configuration | Simulated / backend range | Submap voxel size | SC++ extent and grids |
+|---|---|---|---|---|
+| Current small-field default | `indoor.yaml` | 13 / 13 m | Uniform 0.07 m | 12 m, PC 12×48, CC 24×24 |
+| Explicit former range settings | Base + `range_legacy.yaml` | 13 / 13 m | Uniform 0.07 m | 12 m, PC 12×48, CC 24×24 |
+| Wider layered profile | Base + `range25.yaml` | 25 / 25 m | 0.07 / 0.14 / 0.28 / 0.42 m | 25 m, PC 25×48, CC 50×50 |
+| Wider uniform comparison | Wider profile + sampling override | 25 / 25 m | Uniform 0.07 m | 25 m, PC 25×48, CC 50×50 |
+
+#### Default startup with uniform sampling
+
+The shortest command already disables layered sampling.
+
+```bash
+bash tools/drive.sh --map online
+```
+
+To specify the sampling mode, range and fusion sources explicitly, use this command.
+
+```bash
+bash tools/drive.sh --map online --fusion eskf --global-odom local_opt \
+  --lidar-range 13 --no-range-adaptive-voxel
+```
+
+Expect `CLOUD_RANGE max_m=13.00 layered=0 sparse_planes=0` and `sc_range_m=12.00 sc_grid=12x48/24x24` in the startup log.
+
+#### Explicit former range configuration
+
+```bash
+bash tools/drive.sh --map online --fusion eskf --global-odom local_opt \
+  --lidar-range 13 --params-file config/range_legacy.yaml \
+  --no-range-adaptive-voxel
+```
+
+This matches the current unmodified base configuration's range and sampling settings. It restores only the range, voxel and SC++ settings. Other modules retain the current implementation and configuration.
+
+#### Wider 25 m layered configuration
+
+```bash
+bash tools/drive.sh --map online --fusion eskf --global-odom local_opt \
+  --lidar-range 25 --params-file config/range25.yaml \
+  --range-adaptive-voxel
+```
+
+Distance boundaries are 5 / 12 / 25 m, with 0.07 / 0.14 / 0.28 / 0.42 m voxels and a 25 m cutoff. Sparse ICP plane-neighborhood support is enabled alongside layered sampling. Expect `max_m=25.00 layered=1 sparse_planes=1` and `sc_range_m=25.00 sc_grid=25x48/50x50`. Return-quality filtering beyond 25 m remains unimplemented.
+
+#### Wider 25 m configuration with uniform sampling
+
+```bash
+bash tools/drive.sh --map online --fusion eskf --global-odom local_opt \
+  --lidar-range 25 --params-file config/range25.yaml \
+  --no-range-adaptive-voxel
+```
+
+This uses uniform 0.07 m voxels, disables sparse plane-neighborhood support, and retains the wider SC++ configuration. Expect `max_m=25.00 layered=0 sparse_planes=0`. Monitor `cloud_points`, `window_build` and `backend` because uniform sampling can retain more points.
+
+#### Why the default keeps uniform sampling
+
+With the same historical 13 m raw input data, global XY RMSE for north / south / east / west changed from **4.56 / 6.93 / 5.92 / 7.24 cm** to **5.52 / 9.16 / 7.45 / 9.19 cm** using the wider layered profile. The small-field defaults therefore remain unchanged.
+
+The wider profile changes sampling density, SC++ scale and sparse plane support together. Each replay also restarts the frontend, and the data adds no distant hall structures. These results cannot isolate the effect of layered sampling or establish performance in a larger venue. See [the full comparison](docs/range_sampling.md).
+
+#### ROS 2 hardware startup
+
+After building and installing the project, source the environment for your shell. Use the matching block below.
+
+```bash
+# bash
+source /opt/ros/jazzy/setup.bash
+source build/frontend/install/setup.bash
+source build/install/share/rc_lixvo/local_setup.bash
+```
+
+```zsh
+# zsh
+source /opt/ros/jazzy/setup.zsh
+source build/frontend/install/setup.zsh
+source build/install/share/rc_lixvo/local_setup.zsh
+```
+
+Configure the Livox driver and external IMU, verify timestamps and extrinsics, then select one launch command. Each starts FAST-LIO2 and the backend.
+
+```bash
+# Current default, uniform 13 m
+ros2 launch rc_lixvo indoor.launch.py save_path:="$PWD/arena.map"
+
+# Explicit former range settings, uniform 13 m
+ros2 launch rc_lixvo indoor.launch.py \
+  range_profile:=range_legacy.yaml save_path:="$PWD/arena_legacy.map"
+
+# Wider layered profile
+ros2 launch rc_lixvo indoor.launch.py \
+  range_profile:=range25.yaml save_path:="$PWD/arena_range25.map"
+```
+
+The launch file currently exposes the profile selector. For a 25 m uniform-sampling hardware comparison, keep an existing FAST-LIO2 instance running and start the backend directly with the following command. Run only one backend instance.
+
+```bash
+build/lixvo_node --ros-args --params-file config/indoor.yaml \
+  --params-file config/range25.yaml -p range_adaptive_voxel:=false \
+  -p save_on_exit:=true -p save_path:="$PWD/arena_range25_uniform.map"
+```
+
+Without an M-G365, append `external_imu:=false global_odom_source:=eskf` to a launch command. For direct backend startup, append `-p use_external_imu:=false -p global_odom_source:=eskf`. The `eskf` output path then carries FAST-LIO2 poses, and Local Opt does not run.
+
+#### Overrides and saved maps
+
+- The driver applies the base YAML, additional `--params-file`, then explicit algorithm switches. `--lidar-range` changes simulated returns only.
+- Loaded maps retain their saved range, layered sampling, plane-support and SC++ settings. `--no-range-adaptive-voxel` cannot change a loaded map's sampling policy. Use `--map online` to build a new comparison map.
+- Sampling switches preserve the existing fusion and registration modules. The seven previously enabled algorithm switches keep their base settings.
+- Run `cmake --install build` after editing configuration or launch files. The driving script reads workspace configuration directly.
+
 
 ## Current repository structure
 
@@ -125,33 +253,31 @@ The navigation default builds BTC and Scan Context++ so it matches the current t
 
 ## Latest simulation result
 
-**2026-12-26 — Empty-map online mapping with ESKF, Local Opt and global iSAM2, without wheel odometry**
+**2026-12-28 — 11-minute empty-map drive with ESKF, Local Opt and global iSAM2, without wheel odometry**
 
-Run `build/drive/20261226_205623_867627/run_01_east`. The final telemetry timestamp is **181.995 s** and the mapping log reports **150.04 m** of travel. The saved full graph has **388 nodes, 678 factors and 23 accepted loop closures**. Both adaptive loop covariance and long-baseline direction protection were enabled. Ten loops received a weak-support covariance adjustment and one triggered long-baseline protection. Full and stable map snapshots were saved.
+Run `build/drive/20261228_200824_724558/run_01_east`. The final telemetry timestamp is **673.295 s** and the mapping log reports **893.39 m** of travel. The saved full graph has **1,657 nodes, 2,654 factors and 159 accepted loop closures**, including 838 local ICP edges. Forty-two loops received weak-support covariance adjustments and four triggered long-baseline protection; two triggered both. The backend median / P95 / peak window time was **9.07 / 66.23 / 136.96 ms**. Full and stable map snapshots were saved after the stable-map heuristic reached `revisits=2/2 ready=1`.
 
-The tables use all valid samples from each output against MuJoCo ground truth, including ramps, platforms and loop transitions. XY is horizontal Euclidean error. Height and yaw statistics use absolute errors, including the median. ESKF starts at 0.400 s, Local Opt at 0.600 s, and global output at 1.400 s. All three end at 181.995 s with continuous 5 ms sampling. Values displayed as zero are rounded.
+![Horizontal error and recovery from five IMU interruptions](docs/drive_20261228.png)
 
-| Output | Samples | XY min | XY max | XY mean | XY median | XY RMSE |
+The tables use every valid sample from each output against MuJoCo ground truth. XY is horizontal Euclidean error; height and yaw use absolute errors. Local Opt publishes at the approximately 10 Hz LIO measurement times, while the recorded ESKF and Global streams have a 5 ms median period. Their sample counts and valid intervals therefore differ.
+
+| Output | Samples | XY mean | XY median | XY RMSE | XY P95 | XY peak |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| Local ESKF | 36,320 | 0.16 cm | 9.96 cm | 4.76 cm | 4.80 cm | 5.27 cm |
-| Local Opt | 36,280 | 0.16 cm | 9.96 cm | 4.76 cm | 4.81 cm | 5.27 cm |
-| Global iSAM2 | 36,120 | 0.14 cm | 11.59 cm | 4.77 cm | **4.54 cm** | 5.42 cm |
+| Local ESKF | 134,020 | 5.14 cm | 5.10 cm | 5.64 cm | 8.85 cm | 14.73 cm |
+| Local Opt | 6,694 | 5.05 cm | 5.01 cm | 5.53 cm | 8.63 cm | 14.56 cm |
+| Global iSAM2 | 129,200 | **3.94 cm** | **3.72 cm** | **4.45 cm** | **7.72 cm** | 14.52 cm |
 
-| Output | Height min | Height max | Height mean | Height median | Height RMSE |
-| --- | ---: | ---: | ---: | ---: | ---: |
-| Local ESKF | 0.00 cm | 4.78 cm | 1.82 cm | 1.60 cm | 2.24 cm |
-| Local Opt | 0.00 cm | 4.78 cm | 1.82 cm | 1.60 cm | 2.24 cm |
-| Global iSAM2 | 0.00 cm | 4.27 cm | 1.61 cm | **1.51 cm** | **1.87 cm** |
+| Output | Height mean | Height median | Height RMSE | Yaw mean | Yaw median | Yaw RMSE |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Local ESKF | 1.49 cm | 1.41 cm | 1.73 cm | **0.115°** | **0.078°** | **0.161°** |
+| Local Opt | 1.48 cm | 1.41 cm | 1.72 cm | **0.114°** | **0.078°** | **0.160°** |
+| Global iSAM2 | **1.15 cm** | **1.07 cm** | **1.39 cm** | 0.185° | 0.162° | 0.227° |
 
-| Output | Yaw min | Yaw max | Yaw mean | Yaw median | Yaw RMSE |
-| --- | ---: | ---: | ---: | ---: | ---: |
-| Local ESKF | 0.000° | 0.447° | 0.112° | 0.098° | 0.136° |
-| Local Opt | 0.000° | 0.447° | 0.111° | 0.098° | 0.135° |
-| Global iSAM2 | 0.000° | 0.774° | 0.181° | 0.160° | 0.220° |
+Across 129,200 shared ESKF/Global timestamps from 1.400–673.295 s, global optimization reduces XY RMSE from **5.63 to 4.45 cm**, XY P95 from **8.81 to 7.72 cm**, and height RMSE from **1.73 to 1.39 cm**. Its yaw RMSE is higher: **0.227° versus 0.160°**. This run's Global XY RMSE, XY P95 and yaw RMSE are below the V1.5 planning reference values of 5 cm, 8 cm and 0.3°.
 
-For a comparison over identical timestamps, the 36,120 shared samples from 1.400–181.995 s give XY medians of **4.83 / 4.83 / 4.54 cm**, height medians of **1.62 / 1.62 / 1.51 cm**, and yaw medians of **0.098 / 0.098 / 0.160°**, ordered as ESKF / Local Opt / Global. Global optimization improves median XY error and height accuracy in this run, while its XY peak, XY RMSE and yaw errors are higher than the local outputs.
+Five IMU interruptions triggered ESKF reinitialization. All five recovered; controller-observed times from LOST to local/global valid were **1.89–7.58 s / 2.85–8.47 s**. The status stream reports 96.64% local-valid and 93.11% global-valid messages, including startup and recovery. Global's longest recorded output interval was **2.405 s**.
 
-The original CSV, SVG plot, snapshots, ROS log and computed `accuracy/summary.csv` remain in the local run directory, which Git ignores. Results describe this simulated trajectory. Run `ctest --test-dir build --output-on-failure` to check the code and drive model.
+See the [full run report](docs/drive_20261228.md), [machine-readable metrics](docs/drive_20261228.json) and [V1.5 validation](docs/v15.md). The original CSV, SVG, snapshots and ROS logs remain in the Git-ignored local run directory. These are simulation results; the approximately 11.2-minute run does not replace the 60-minute soak or on-robot acceptance tests. Run `ctest --test-dir build --output-on-failure` to check the code and drive model.
 
 ## Quick start
 
@@ -207,7 +333,7 @@ ros2 launch rc_lixvo indoor.launch.py save_path:="$PWD/arena.map"
 
 Run `bash tools/drive.sh --map online` to use the default ESKF fusion and Local Opt graph input. For FAST-LIO2 output without external IMU fusion, use `--fusion lio`. This automatically selects the `eskf` output path, which carries FAST-LIO2 poses in that mode.
 
-The driving simulator enables all seven switches in `config/indoor.yaml`. Each can be overridden independently at startup. This example starts without a map or wheel encoders. ESKF and Local Opt both publish, and the graph consumes Local Opt poses.
+The driving simulator enables the algorithm switches in `config/indoor.yaml`. Each can be overridden independently at startup. This example starts without a map or wheel encoders. ESKF and Local Opt both publish, and the graph consumes Local Opt poses.
 
 ```bash
 bash tools/drive.sh --map online --fusion eskf --global-odom local_opt \
@@ -220,13 +346,16 @@ bash tools/drive.sh --map online --fusion eskf --global-odom local_opt \
 |---|---|---|
 | `--local-icp-regularization` | `local_icp_regularization` | Uses `D(C + I)D` for new local ICP edges during online mapping. `C` is the normalized covariance and `D` contains the original standard deviations. Cross terms are preserved. Reloading snapshots leaves stored edges unchanged. |
 | `--btc-coarse-registration` | `btc_coarse_registration` | Retries failed registrations using gravity-leveled BTC corner pairs to estimate yaw and translation independently. Retains spatial retrieval, reciprocal ICP, motion and heading gates, two-window confirmation and deduplication. Blind starts use the original pipeline until an alignment exists. Requires BTC features. |
+| `--btc-coarse-mapping` / `--btc-coarse-query` | `btc_coarse_mapping` / `btc_coarse_query` | Enable corner-pair recovery separately for new and loaded maps. Both default to on and require `btc_coarse_registration`. |
+| `--btc-coarse-mapping-agreement-m` | `btc_coarse_mapping_agreement_m` | If either window uses corner-pair recovery while mapping, the indoor profile requires the two odometry-compensated translations to agree within 0.07 m. Loaded maps and ordinary pairs retain 0.25 m. |
+| `--loop-support-scale` / `--loop-direction-scale` | `loop_support_scale` / `loop_direction_scale` | Multipliers for the support and direction variance additions on new loops. Both default to 1 and accept 0–100. See the [three-batch evaluation](docs/ablation13/tuning/README.md). |
 | `--btc-adaptive-corners` | `btc_adaptive_corners` | Keeps strong native BTC corners. Below `min(24, keys)`, adds maxima from a horizontal projection through the sensor, then weaker native plane maxima. Enforces `btc_nms_m` spacing on additions. |
 | `--btc-post-icp-inliers` | `btc_post_icp_inliers` | Recounts one-to-one corner matches at both final ICP poses. The smaller inlier fraction contributes a bounded ranking bonus when both directions have distributed support. Prior-only starts retain strict geometry gates. |
 | `--loop-adaptive-covariance` | `loop_adaptive_covariance` | Reduces horizontal and yaw weight for new loops with weak reciprocal BTC support. Skipped with legacy features. |
 | `--loop-long-baseline-guard` | `loop_long_baseline_guard` | Reduces cross-baseline translation and yaw weight when horizontal separation exceeds 2 m and absolute yaw–lateral correlation exceeds 0.90. |
-| `--frontend-health` | `frontend_health` | Publishes `diagnostic_msgs/msg/DiagnosticArray` on `/lixvo/frontend_health` at 5 Hz and on tracking transitions. Reports timing, rejected updates, pre-correction ESKF innovations and window geometry, without changing fusion or graph weights. |
+| `--frontend-health` | `frontend_health` | Publishes `diagnostic_msgs/msg/DiagnosticArray` on `/lixvo/frontend_health` at 5 Hz and on tracking transitions. Reports timing, rejected updates, pre-correction ESKF innovations and window geometry, independently of the always-on localization safety checks. |
 
-Use `--no-btc-adaptive-corners --no-btc-post-icp-inliers` to restore the original extraction and scoring. The ROS 2 launch file also enables all seven switches, external IMU fusion and Local Opt graph input by default. To inspect the simulator from a ROS 2 shell, use `ROS_DOMAIN_ID="${LIXVO_SIM_DOMAIN:-117}" ros2 topic echo /lixvo/frontend_health`.
+Use `--no-btc-adaptive-corners --no-btc-post-icp-inliers` to restore the original extraction and scoring. The ROS 2 launch file also enables the algorithm switches, external IMU fusion and Local Opt graph input by default. To inspect the simulator from a ROS 2 shell, use `ROS_DOMAIN_ID="${LIXVO_SIM_DOMAIN:-117}" ros2 topic echo /lixvo/frontend_health`.
 
 The default strong threshold is six occupied bins. Reserves may use up to two fewer bins, down to four. Thresholds already at or below four stay unchanged. The 50-bit descriptors and default caps of 80 corners and 240 triangles are unchanged. Loading an existing map preserves historical descriptors and track indices. Only live windows get new corners until the map is rebuilt. `key_corners` and `key_triangles` report the new keyframe counts or `-1` when no keyframe was added.
 
@@ -273,6 +402,7 @@ MID-360 point cloud + built-in IMU
 
 ## Documentation and validation scope
 
+- [Long-run simulation report](docs/drive_20261228.md): 893.39 m mapping, accuracy, five IMU recoveries and reproducible metrics.
 - [Chinese README](README.zh-CN.md): complete build, runtime, interface, parameter and testing documentation.
 - [Handoff guide](handoff/README.md): clean setup, keyboard controls, snapshots and reproduction commands.
 - [MID-360 45° field experiment](docs/field45.md): mapping and relocalization routes, error tables and reproducibility details.
@@ -280,4 +410,6 @@ MID-360 point cloud + built-in IMU
 
 Current results cover synthetic replay, local ROS 2 message tests and simulation. Robot rosbags, sensor extrinsic calibration, chassis geometry, hardware ground truth and latency on the target 7840HS platform still require on-robot validation.
 
-With external IMU fusion enabled, `/lixvo/local_opt` is a parallel fixed-lag smoother. It estimates Pose3, velocity and IMU bias using raw external IMU preintegration and robust FAST-LIO pose factors. It marginalizes expired states with a linearized Schur complement that retains the joint pose, velocity and bias covariance. `/lixvo/odom` remains the ESKF output. Set `global_odom_source` to `local_opt` to feed smoother poses into local ICP and the global graph. The shipped YAML, launch file and simulator default to `local_opt`. A node started without a parameter file retains the `eskf` fallback.
+`/lixvo/status` publishes localization health at about 20 Hz. Require fresh `local_valid` for motion and `global_valid` for map goals. The simulator scales motion on degradation and brakes on local loss or heartbeat timeout. The robot controller must implement its own watchdog and independent stop.
+
+Use `enable_local_optimizer:=false global_odom_source:=eskf` to disable smoothing. With external IMU fusion and smoothing enabled, `/lixvo/local_opt` publishes pose, twist and covariance at valid measurement times. Its fixed-lag solver runs on a separate thread. It estimates Pose3, velocity and IMU bias using raw external IMU preintegration and robust FAST-LIO pose factors. It marginalizes expired states with a linearized Schur complement that retains the joint pose, velocity and bias covariance. `/lixvo/odom` remains the ESKF output. Set `global_odom_source` to `local_opt` to feed smoother poses into local ICP and the global graph. The shipped YAML, launch file and simulator default to `local_opt`. A node started without a parameter file retains the `eskf` fallback.

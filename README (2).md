@@ -1,6 +1,6 @@
 # rc-lio-graph 的算法设计与当前实现
 
-**更新于 2026-12-26。** 本文按当前代码、默认配置与已完成的仿真整理实现状态。系统使用官方 FAST-LIO2、外置 M-G365 融合、并行 ESKF 与 Local Opt、BTC + SC++ 地点识别和全局 GTSAM iSAM2。没有先验地图时从空图在线建图，保存后可跨运行重定位。
+**更新于 2026-12-28。** 本文按当前代码、默认配置与已完成的仿真整理实现状态。系统使用官方 FAST-LIO2、外置 M-G365 融合、并行 ESKF 与 Local Opt、BTC + SC++ 地点识别和全局 GTSAM iSAM2。没有先验地图时从空图在线建图，保存后可跨运行重定位。
 
 项目展示名为 `rc-lio-graph`，当前 ROS 2 包名仍为 `rc_lixvo`，节点名为 `lixvo`。构建、launch、安装路径和话题需使用各自实际名称。快速上手见 [英文 README](README.md)、[中文 README](README.zh-CN.md)，完整四方向重定位与窗口实验见 [field45 报告](docs/field45.md)。
 
@@ -81,6 +81,8 @@ ESKF 与 Local Opt 共用 FAST-LIO2 和外置 IMU，输出存在相关性。全�
 
 ## 4. 点云积分与关键帧
 
+距离处理已按 [improve.md](improve.md) 完成审查与实现，参数和完整回放对照见 [距离改进说明](docs/range_sampling.md)。小场地默认维持 13 m 和均匀采样，扩距方案通过 `config/range25.yaml` 独立开启。该配置按单帧距离分层采样，SC++ 为 25 m、径向 25 圈、笛卡尔 50 × 50 格。BTC 内部的 13 m 截断已移除。加载旧地图沿用原范围与描述图尺度。
+
 当前采用共享扫描缓冲区，最大窗口宽度 0.9 s、输出步长 0.3 s。逻辑窗口按传感器时间定义为 `[t₀ + kH, t₀ + kH + W)`。正常 10 Hz 扫描时通常每窗约 9 帧，相邻窗口共享约 6 帧，子图输出频率约 3.33 Hz。
 
 FAST-LIO2 完成帧内去畸变。跨帧积分将第 i 帧点按以下关系变换到窗口末端参考系，位姿在窗口末端时间插值。
@@ -97,7 +99,11 @@ $$
 | `max_gap_ms` | 180 | 扫描间断超过门限时清空窗口 |
 | `max_path_m` | 3.0 | 窗口内累计平移上限，运动过大则缩短窗口 |
 | `max_turn_rad` | 1.05 | 窗口内累计转角上限 |
-| `voxel_m` | 0.07 | 子图降采样体素大小，米 |
+| `voxel_m` | 0.07 | 子图基础体素，米 |
+| `pointcloud_max_range_m` | 13.0 | 单帧距离上限，扩距配置为 25.0 米 |
+| `range_adaptive_voxel` | false | 扩距配置开启分层采样及稀疏平面邻域支持 |
+| `range_breakpoints_m` | [5.0, 12.0, 25.0] | 四层的距离分界，米 |
+| `range_voxel_scale` | [1.0, 2.0, 4.0, 6.0] | 各层体素相对基础体素的倍数 |
 | `key_distance_m` / `key_turn_rad` | 0.30 / 0.35 | 关键帧平移与转角门限 |
 
 并非每个窗口都创建图节点。特征在所属子图局部坐标中保存，图优化整体调整节点位姿。当前不会因位姿图优化重新积分各子图内部原始扫描。实现见 [window.cpp](src/window.cpp) 与 [slam.cpp](src/slam.cpp)。
@@ -201,6 +207,123 @@ ros2 launch rc_lixvo indoor.launch.py external_imu:=false global_odom_source:=es
 
 修改配置或 launch 后运行 `cmake --install build` 更新安装目录。`drive.sh` 直接读取工作区配置。直接启动节点但不加载参数文件时，C++ 内部默认值仍可能不同，应以实际启动日志为准。
 
+### 不同距离配置的完整启动命令
+
+以下命令在项目根目录执行，每次选一组启动。全部驾驶命令显式使用 `--map online` 从空图建图，默认运行 ESKF 和 Local Opt，全局图使用 Local Opt，码盘关闭。`bash tools/drive.sh` 会自行加载 ROS 环境。需要使用仓库内仿真资源时，在驾驶命令末尾添加 `--root "$PWD/handoff/assets"`。
+
+**当前默认是不分层。** 裸命令 `bash tools/drive.sh` 的地图选项默认是 `ring`，会尝试加载已有地图。检查当前建图方法时请保留 `--map online`。
+
+| 方案 | 对应配置 | 模拟雷达 / 后端距离 | 子图体素 | SC++ 范围与网格 |
+|---|---|---|---|---|
+| 当前小场地默认 | `indoor.yaml` | 13 / 13 m | 全距离 0.07 m | 12 m，PC 12×48，CC 24×24 |
+| 原距离显式对照 | `indoor.yaml` + `range_legacy.yaml` | 13 / 13 m | 全距离 0.07 m | 12 m，PC 12×48，CC 24×24 |
+| 25 m 分层 | `indoor.yaml` + `range25.yaml` | 25 / 25 m | 0.07 / 0.14 / 0.28 / 0.42 m | 25 m，PC 25×48，CC 50×50 |
+| 25 m 均匀采样对照 | 同上，再显式关闭分层 | 25 / 25 m | 全距离 0.07 m | 25 m，PC 25×48，CC 50×50 |
+
+#### 1. 当前默认启动，不使用分层
+
+最简命令已经关闭分层。
+
+```bash
+bash tools/drive.sh --map online
+```
+
+希望在命令中明确锁定不分层时使用下面这一组。融合与全局图来源也显式写出。
+
+```bash
+bash tools/drive.sh --map online --fusion eskf --global-odom local_opt \
+  --lidar-range 13 --no-range-adaptive-voxel
+```
+
+预期启动日志包含 `CLOUD_RANGE max_m=13.00 layered=0 sparse_planes=0` 和 `sc_range_m=12.00 sc_grid=12x48/24x24`。
+
+#### 2. 原距离默认配置，显式加载对照文件
+
+```bash
+bash tools/drive.sh --map online --fusion eskf --global-odom local_opt \
+  --lidar-range 13 --params-file config/range_legacy.yaml \
+  --no-range-adaptive-voxel
+```
+
+这组与当前未修改的 `indoor.yaml` 使用相同距离和均匀采样策略。`range_legacy.yaml` 仅恢复距离、体素和 SC++ 相关设置，其他算法仍沿用当前主配置，历史版本的全部代码与参数不会因此回退。
+
+#### 3. 启用 25 m 分层方案
+
+```bash
+bash tools/drive.sh --map online --fusion eskf --global-odom local_opt \
+  --lidar-range 25 --params-file config/range25.yaml \
+  --range-adaptive-voxel
+```
+
+距离分界为 5 / 12 / 25 m，体素依次为 0.07 / 0.14 / 0.28 / 0.42 m，上限为 25 m。同步启用稀疏 ICP 平面邻域支持。预期日志包含 `CLOUD_RANGE max_m=25.00 layered=1 sparse_planes=1` 和 `sc_range_m=25.00 sc_grid=25x48/50x50`。25 m 以上点默认被裁掉，回波质量筛选尚未实现。
+
+#### 4. 保留 25 m 范围，单独关闭分层
+
+```bash
+bash tools/drive.sh --map online --fusion eskf --global-odom local_opt \
+  --lidar-range 25 --params-file config/range25.yaml \
+  --no-range-adaptive-voxel
+```
+
+此时子图全距离使用 0.07 m 体素，稀疏平面邻域支持也关闭，SC++ 保留 25 m 配置。预期日志包含 `max_m=25.00 layered=0 sparse_planes=0`。这组可能保留更多点，需要关注 `cloud_points`、`window_build` 和 `backend`。
+
+#### 为什么小场地默认关闭分层
+
+现有四方向回放使用同一批历史 13 m 原始输入。扩距分层方案同时改变采样密度、SC++ 尺度和稀疏平面支持，四条路线的全局 XY RMSE 分别由 **4.56 / 6.93 / 5.92 / 7.24 cm** 变为 **5.52 / 9.16 / 7.45 / 9.19 cm**，顺序为北、南、东、西。因此当前小场地保持原范围和均匀采样，将扩距方案留作独立配置。
+
+这次比较没有新增体育馆外围回波，前端也在每次运行中独立初始化，无法将变化单独归因于分层。扩大范围在真实外围结构上的收益仍需验证。详细测试见 [距离改进说明](docs/range_sampling.md)。
+
+#### ROS 2 实机启动
+
+先按实际 shell 加载环境，完成构建安装后再运行 launch。以下分别为 bash 和 zsh，选用当前 shell 对应的一组。
+
+```bash
+# bash
+source /opt/ros/jazzy/setup.bash
+source build/frontend/install/setup.bash
+source build/install/share/rc_lixvo/local_setup.bash
+```
+
+```zsh
+# zsh
+source /opt/ros/jazzy/setup.zsh
+source build/frontend/install/setup.zsh
+source build/install/share/rc_lixvo/local_setup.zsh
+```
+
+当前默认、原距离显式对照、25 m 分层的 launch 命令依次如下。实机需先接好 Livox 驱动与外置 IMU，核对坐标轴、安装外参及时间戳。launch 会启动 FAST-LIO2 和后端。
+
+```bash
+# 当前主配置，13 m 均匀采样
+ros2 launch rc_lixvo indoor.launch.py save_path:="$PWD/arena.map"
+
+# 原距离显式对照，13 m 均匀采样
+ros2 launch rc_lixvo indoor.launch.py \
+  range_profile:=range_legacy.yaml save_path:="$PWD/arena_legacy.map"
+
+# 25 m 分层方案
+ros2 launch rc_lixvo indoor.launch.py \
+  range_profile:=range25.yaml save_path:="$PWD/arena_range25.map"
+```
+
+launch 当前没有单独暴露分层开关参数。需要实机测试 25 m 均匀采样时，保持已有 FAST-LIO2 运行，使用下面的后端命令替代 launch 中的后端，避免同时启动两个 `lixvo` 节点。
+
+```bash
+build/lixvo_node --ros-args --params-file config/indoor.yaml \
+  --params-file config/range25.yaml -p range_adaptive_voxel:=false \
+  -p save_on_exit:=true -p save_path:="$PWD/arena_range25_uniform.map"
+```
+
+没有连接 M-G365 时，launch 命令添加 `external_imu:=false global_odom_source:=eskf`。直接节点命令则添加 `-p use_external_imu:=false -p global_odom_source:=eskf`。此时保留的 `eskf` 输出路径转发 FAST-LIO2 位姿，Local Opt 不运行。
+
+#### 参数覆盖和旧地图注意事项
+
+- 驾驶脚本按 `indoor.yaml`、`--params-file`、命令行开关的顺序覆盖参数。`--lidar-range` 只控制模拟雷达，需要与后端范围一起设置。
+- 加载 `.map` 时，距离、分层、平面支持与 SC++ 尺度由快照决定。命令行的 `--no-range-adaptive-voxel` 无法改写已加载地图的采样策略。测试这些配置应使用 `--map online` 重新建图。
+- 配置分层并不会关闭现有七个算法模块。ESKF、Local Opt、局部 ICP 正则化、BTC 与回环保护仍按主配置运行。
+- 修改配置或 launch 后执行 `cmake --install build` 更新安装目录。驾驶脚本直接读取工作区配置。
+
+
 ## 9. 日志与诊断
 
 每条新加入的有效回环输出 `LOOP_SUCCESS`，包含两节点 ID、相对位姿、标称噪声、初值内点、ICP 后内点、分布标志、特征数、水平基线、方向相关系数和协方差增量。终端与 `session.log` 同时记录，MuJoCo 的计数只统计本轮新加入的有效回环。
@@ -215,19 +338,21 @@ ros2 launch rc_lixvo indoor.launch.py external_imu:=false global_odom_source:=es
 
 ## 10. 最新已完成实验
 
-### 10.1 自由驾驶在线建图
+### 10.1 长时间自由驾驶在线建图
 
-基准为 `build/drive/20261226_205623_867627/run_01_east`。最终遥测时间 181.995 s，记录里程 150.04 m，完整图为 388 个节点、678 个因子、23 条回环。10 条回环触发弱支持降权，1 条触发长基线保护。
+2026-12-28 的基准为 `build/drive/20261228_200824_724558/run_01_east`。最终遥测时间 **673.295 s**，记录里程 **893.39 m**，完整图为 **1,657 个节点、2,654 个因子、159 条回环**，另有 838 条局部 ICP 边。42 条回环触发弱支持降权，4 条触发长基线保护，其中 2 条同时触发两项。后端窗口耗时中位数 / P95 / 最大值为 **9.07 / 66.23 / 136.96 ms**。
 
-按各路全部有效样本计算，位置单位为厘米，航向为度。
+按各路全部有效样本计算，位置单位为厘米，航向为度。Local Opt 约 10 Hz 输出，ESKF 与 Global 记录的中位周期为 5 ms。
 
-| 输出 | 样本数 | XY 最小 | XY 平均 | XY 中位数 | XY RMSE | XY 最大 | 高度中位数 | 航向中位数 |
+| 输出 | 样本数 | XY 平均 | XY 中位数 | XY RMSE | XY P95 | XY 最大 | 高度 RMSE | 航向 RMSE |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
-| ESKF | 36,320 | 0.16 | 4.76 | 4.80 | 5.27 | 9.96 | 1.60 | 0.098 |
-| Local Opt | 36,280 | 0.16 | 4.76 | 4.81 | 5.27 | 9.96 | 1.60 | 0.098 |
-| Global | 36,120 | 0.14 | 4.77 | 4.54 | 5.42 | 11.59 | 1.51 | 0.160 |
+| ESKF | 134,020 | 5.14 | 5.10 | 5.64 | 8.85 | 14.73 | 1.73 | **0.161** |
+| Local Opt | 6,694 | 5.05 | 5.01 | 5.53 | 8.63 | 14.56 | 1.72 | **0.160** |
+| Global | 129,200 | **3.94** | **3.72** | **4.45** | **7.72** | 14.52 | **1.39** | 0.227 |
 
-三路从不同时间开始输出，统计均包含实际发布的完整时段，绝对高度与绝对航向误差用于中位数。Global 的 XY 中位数与高度更好，XY 峰值、XY RMSE 和航向误差高于局部输出。共同时间戳与完整误差表见 [README.md](README.md#latest-simulation-result)。
+在 129,200 个 ESKF／Global 公共时间戳上，Global 将 XY RMSE 从 5.63 降至 4.45 cm，高度 RMSE 从 1.73 降至 1.39 cm，航向 RMSE 从 0.160 增至 0.227°。本次 Global 的 XY RMSE、P95 和航向 RMSE 数值低于 V1.5 计划的 5 cm、8 cm 和 0.3° 仿真参考门限。
+
+运行中发生 5 次 IMU 间断，均重新初始化并恢复；控制端从 LOST 到局部／全局有效为 **1.89–7.58 / 2.85–8.47 s**。Global 最长输出间隔为 2.405 s。完整地图与稳定地图均已保存。逐次恢复、全部误差和复算命令见[长时间运行报告](docs/drive_20261228.md)与[评分 JSON](docs/drive_20261228.json)。这段约 11.2 分钟的仿真不替代 60 分钟连续测试和实车验收。
 
 ### 10.2 四方向盲重定位
 

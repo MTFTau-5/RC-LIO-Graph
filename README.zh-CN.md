@@ -2,7 +2,7 @@
 
 **rc-lio-graph 小场地建图与重定位**
 
-[English README](README.md)
+[English README](README.md) · [最新 11 分钟自由驾驶报告](docs/drive_20261228.md) · [V1.5 运行模式、故障恢复和仿真验收](docs/v15.md)
 
 本项目面向 ROS 2 Jazzy、Livox MID-360 的小场地在线建图与基于先验地图的重定位。系统由官方 FAST-LIO2 前端、可选 15 状态 ESKF、并行固定时滞 IMU 预积分优化器、BTC + Scan Context++ 场景检索、几何验证和 GTSAM iSAM2 Pose3 后端组成，并附带 MuJoCo + RViz2 键盘仿真及 RC 2027 场地资源。
 
@@ -83,11 +83,137 @@ ros2 topic hz /livox/imu
 ros2 topic hz /mg365/imu
 ros2 topic hz /lixvo/local_opt
 ros2 topic echo /lixvo/frontend_health --once
+ros2 topic echo /lixvo/status --once
 ros2 bag record /livox/lidar /livox/imu /mg365/imu /Odometry \
-  /lixvo/odom /lixvo/local_opt /lixvo/global /lixvo/frontend_health
+  /cloud_registered_body /lixvo/odom /lixvo/local_opt /lixvo/global /lixvo/frontend_health /lixvo/status
 ```
 
 建图后用 `ros2 service call /lixvo/save std_srvs/srv/Trigger '{}'` 请求保存。等节点打印 `saved` 和完整路径后再关闭。下次启动时添加 `load_map:="$PWD/robot.map"`，并将 `save_path` 换成另一个文件。仓库中的精度数据来自仿真，实车精度需用独立参考轨迹验收。
+
+## 可配置点云范围与分层降采样
+
+后端范围已经参数化。独立配置 `config/range25.yaml` 将范围扩大到 25 m，按 5 / 12 / 25 m 分界使用 0.07 / 0.14 / 0.28 / 0.42 m 体素。BTC 删除内部 13 m 截断，SC++ 同步调整到 25 m 范围并维持约 1 m 网格。稀疏 ICP 平面单元可从相邻体素收集支持，原有几何验收门限保留。ESKF 与 Local Opt 的融合方法保持原实现。
+
+小场地默认保留 13 m 与均匀采样，因为现有 13 m 原始输入的四方向回放中，扩距配置的 XY RMSE 均有所增加。有外围结构时可运行 `bash tools/drive.sh --map online --lidar-range 25 --params-file config/range25.yaml`，用 `--no-range-adaptive-voxel` 单独关闭分层。加载地图时沿用快照中的采样与描述参数。当前没有经过校准的回波质量筛选，扩距配置不使用 25 m 以外的点。
+
+完整参数、旧地图兼容方式、日志和四方向对照结果见 [距离改进说明](docs/range_sampling.md)。下方精度表继续对应各自历史运行。
+
+### 不同距离配置的完整启动命令
+
+以下命令在项目根目录执行，每次选一组启动。全部驾驶命令显式使用 `--map online` 从空图建图，默认运行 ESKF 和 Local Opt，全局图使用 Local Opt，码盘关闭。`bash tools/drive.sh` 会自行加载 ROS 环境。需要使用仓库内仿真资源时，在驾驶命令末尾添加 `--root "$PWD/handoff/assets"`。
+
+**当前默认是不分层。** 裸命令 `bash tools/drive.sh` 的地图选项默认是 `ring`，会尝试加载已有地图。检查当前建图方法时请保留 `--map online`。
+
+| 方案 | 对应配置 | 模拟雷达 / 后端距离 | 子图体素 | SC++ 范围与网格 |
+|---|---|---|---|---|
+| 当前小场地默认 | `indoor.yaml` | 13 / 13 m | 全距离 0.07 m | 12 m，PC 12×48，CC 24×24 |
+| 原距离显式对照 | `indoor.yaml` + `range_legacy.yaml` | 13 / 13 m | 全距离 0.07 m | 12 m，PC 12×48，CC 24×24 |
+| 25 m 分层 | `indoor.yaml` + `range25.yaml` | 25 / 25 m | 0.07 / 0.14 / 0.28 / 0.42 m | 25 m，PC 25×48，CC 50×50 |
+| 25 m 均匀采样对照 | 同上，再显式关闭分层 | 25 / 25 m | 全距离 0.07 m | 25 m，PC 25×48，CC 50×50 |
+
+#### 1. 当前默认启动，不使用分层
+
+最简命令已经关闭分层。
+
+```bash
+bash tools/drive.sh --map online
+```
+
+希望在命令中明确锁定不分层时使用下面这一组。融合与全局图来源也显式写出。
+
+```bash
+bash tools/drive.sh --map online --fusion eskf --global-odom local_opt \
+  --lidar-range 13 --no-range-adaptive-voxel
+```
+
+预期启动日志包含 `CLOUD_RANGE max_m=13.00 layered=0 sparse_planes=0` 和 `sc_range_m=12.00 sc_grid=12x48/24x24`。
+
+#### 2. 原距离默认配置，显式加载对照文件
+
+```bash
+bash tools/drive.sh --map online --fusion eskf --global-odom local_opt \
+  --lidar-range 13 --params-file config/range_legacy.yaml \
+  --no-range-adaptive-voxel
+```
+
+这组与当前未修改的 `indoor.yaml` 使用相同距离和均匀采样策略。`range_legacy.yaml` 仅恢复距离、体素和 SC++ 相关设置，其他算法仍沿用当前主配置，历史版本的全部代码与参数不会因此回退。
+
+#### 3. 启用 25 m 分层方案
+
+```bash
+bash tools/drive.sh --map online --fusion eskf --global-odom local_opt \
+  --lidar-range 25 --params-file config/range25.yaml \
+  --range-adaptive-voxel
+```
+
+距离分界为 5 / 12 / 25 m，体素依次为 0.07 / 0.14 / 0.28 / 0.42 m，上限为 25 m。同步启用稀疏 ICP 平面邻域支持。预期日志包含 `CLOUD_RANGE max_m=25.00 layered=1 sparse_planes=1` 和 `sc_range_m=25.00 sc_grid=25x48/50x50`。25 m 以上点默认被裁掉，回波质量筛选尚未实现。
+
+#### 4. 保留 25 m 范围，单独关闭分层
+
+```bash
+bash tools/drive.sh --map online --fusion eskf --global-odom local_opt \
+  --lidar-range 25 --params-file config/range25.yaml \
+  --no-range-adaptive-voxel
+```
+
+此时子图全距离使用 0.07 m 体素，稀疏平面邻域支持也关闭，SC++ 保留 25 m 配置。预期日志包含 `max_m=25.00 layered=0 sparse_planes=0`。这组可能保留更多点，需要关注 `cloud_points`、`window_build` 和 `backend`。
+
+#### 为什么小场地默认关闭分层
+
+现有四方向回放使用同一批历史 13 m 原始输入。扩距分层方案同时改变采样密度、SC++ 尺度和稀疏平面支持，四条路线的全局 XY RMSE 分别由 **4.56 / 6.93 / 5.92 / 7.24 cm** 变为 **5.52 / 9.16 / 7.45 / 9.19 cm**，顺序为北、南、东、西。因此当前小场地保持原范围和均匀采样，将扩距方案留作独立配置。
+
+这次比较没有新增体育馆外围回波，前端也在每次运行中独立初始化，无法将变化单独归因于分层。扩大范围在真实外围结构上的收益仍需验证。详细测试见 [距离改进说明](docs/range_sampling.md)。
+
+#### ROS 2 实机启动
+
+先按实际 shell 加载环境，完成构建安装后再运行 launch。以下分别为 bash 和 zsh，选用当前 shell 对应的一组。
+
+```bash
+# bash
+source /opt/ros/jazzy/setup.bash
+source build/frontend/install/setup.bash
+source build/install/share/rc_lixvo/local_setup.bash
+```
+
+```zsh
+# zsh
+source /opt/ros/jazzy/setup.zsh
+source build/frontend/install/setup.zsh
+source build/install/share/rc_lixvo/local_setup.zsh
+```
+
+当前默认、原距离显式对照、25 m 分层的 launch 命令依次如下。实机需先接好 Livox 驱动与外置 IMU，核对坐标轴、安装外参及时间戳。launch 会启动 FAST-LIO2 和后端。
+
+```bash
+# 当前主配置，13 m 均匀采样
+ros2 launch rc_lixvo indoor.launch.py save_path:="$PWD/arena.map"
+
+# 原距离显式对照，13 m 均匀采样
+ros2 launch rc_lixvo indoor.launch.py \
+  range_profile:=range_legacy.yaml save_path:="$PWD/arena_legacy.map"
+
+# 25 m 分层方案
+ros2 launch rc_lixvo indoor.launch.py \
+  range_profile:=range25.yaml save_path:="$PWD/arena_range25.map"
+```
+
+launch 当前没有单独暴露分层开关参数。需要实机测试 25 m 均匀采样时，保持已有 FAST-LIO2 运行，使用下面的后端命令替代 launch 中的后端，避免同时启动两个 `lixvo` 节点。
+
+```bash
+build/lixvo_node --ros-args --params-file config/indoor.yaml \
+  --params-file config/range25.yaml -p range_adaptive_voxel:=false \
+  -p save_on_exit:=true -p save_path:="$PWD/arena_range25_uniform.map"
+```
+
+没有连接 M-G365 时，launch 命令添加 `external_imu:=false global_odom_source:=eskf`。直接节点命令则添加 `-p use_external_imu:=false -p global_odom_source:=eskf`。此时保留的 `eskf` 输出路径转发 FAST-LIO2 位姿，Local Opt 不运行。
+
+#### 参数覆盖和旧地图注意事项
+
+- 驾驶脚本按 `indoor.yaml`、`--params-file`、命令行开关的顺序覆盖参数。`--lidar-range` 只控制模拟雷达，需要与后端范围一起设置。
+- 加载 `.map` 时，距离、分层、平面支持与 SC++ 尺度由快照决定。命令行的 `--no-range-adaptive-voxel` 无法改写已加载地图的采样策略。测试这些配置应使用 `--map online` 重新建图。
+- 配置分层并不会关闭现有七个算法模块。ESKF、Local Opt、局部 ICP 正则化、BTC 与回环保护仍按主配置运行。
+- 修改配置或 launch 后执行 `cmake --install build` 更新安装目录。驾驶脚本直接读取工作区配置。
+
 
 ## 当前项目结构
 
@@ -124,31 +250,31 @@ RC-LIO-Graph/
 
 ## 最近一次仿真结果
 
-**2026-12-22，空图在线建图 + ESKF、Local Opt 和全局 iSAM2，无码盘**
+**2026-12-28，约 11 分钟空图自由驾驶 + ESKF、Local Opt 和全局 iSAM2，无码盘**
 
-运行目录为 `build/drive/20261222_203924_477435/run_01_east`。仿真驾驶持续 **185.895 s**，后端记录里程 **183.22 m**。退出时保存了 **374 个节点、642 个因子和 27 条成功回环**，并写出完整地图与稳定地图快照。
+运行目录为 `build/drive/20261228_200824_724558/run_01_east`。最终遥测时间为 **673.295 s**，后端记录里程 **893.39 m**。退出时保存了 **1,657 个节点、2,654 个因子和 159 条成功回环**，其中包含 838 条局部 ICP 边。42 条回环触发弱支持降权，4 条触发长基线保护，其中 2 条同时触发两项。后端单窗口耗时中位数 / P95 / 最大值为 **9.07 / 66.23 / 136.96 ms**。稳定地图达到 `revisits=2/2 ready=1`，完整地图和稳定地图均已保存。
 
-下表使用 `run_01_east.csv` 中全部有效输出，相对 MuJoCo 真值计算。最小、最大、平均和中位数均使用绝对误差，RMSE 为均方根误差。
+![五次 IMU 间断的水平误差与恢复时间](docs/drive_20261228.png)
 
-| 输出 | 样本数 | 平面最小 | 平面最大 | 平面平均 | 平面中位数 | 平面 RMSE |
+下表使用每一路的全部有效输出，相对 MuJoCo 真值计算。XY 为水平欧氏误差，高度与航向均使用绝对误差。Local Opt 在约 10 Hz 的 LIO 测量时刻输出，ESKF 和 Global 记录的中位周期为 5 ms，因此三路的样本数和有效区间不同。
+
+| 输出 | 样本数 | XY 平均 | XY 中位数 | XY RMSE | XY P95 | XY 最大 |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| Local ESKF / 局部里程计 | 37,100 | 0.23 cm | 11.63 cm | 5.38 cm | 5.13 cm | 5.87 cm |
-| Local Opt / 固定时滞优化 | 37,060 | 0.26 cm | 11.63 cm | 5.38 cm | 5.13 cm | 5.87 cm |
-| Global iSAM2 / 全局优化 | 36,900 | 0.06 cm | 12.88 cm | **4.97 cm** | **4.58 cm** | **5.49 cm** |
+| Local ESKF / 局部里程计 | 134,020 | 5.14 cm | 5.10 cm | 5.64 cm | 8.85 cm | 14.73 cm |
+| Local Opt / 固定时滞优化 | 6,694 | 5.05 cm | 5.01 cm | 5.53 cm | 8.63 cm | 14.56 cm |
+| Global iSAM2 / 全局优化 | 129,200 | **3.94 cm** | **3.72 cm** | **4.45 cm** | **7.72 cm** | 14.52 cm |
 
-| 输出 | 高度最小 | 高度最大 | 高度平均 | 高度中位数 | 高度 RMSE |
-| --- | ---: | ---: | ---: | ---: | ---: |
-| Local ESKF / 局部里程计 | 0.00 cm | 6.12 cm | 1.84 cm | 1.32 cm | 2.41 cm |
-| Local Opt / 固定时滞优化 | 0.00 cm | 6.12 cm | 1.84 cm | 1.32 cm | 2.41 cm |
-| Global iSAM2 / 全局优化 | 0.00 cm | 10.46 cm | 3.03 cm | 2.34 cm | 4.01 cm |
+| 输出 | 高度平均 | 高度中位数 | 高度 RMSE | 航向平均 | 航向中位数 | 航向 RMSE |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Local ESKF / 局部里程计 | 1.49 cm | 1.41 cm | 1.73 cm | **0.115°** | **0.078°** | **0.161°** |
+| Local Opt / 固定时滞优化 | 1.48 cm | 1.41 cm | 1.72 cm | **0.114°** | **0.078°** | **0.160°** |
+| Global iSAM2 / 全局优化 | **1.15 cm** | **1.07 cm** | **1.39 cm** | 0.185° | 0.162° | 0.227° |
 
-| 输出 | 航向最小 | 航向最大 | 航向平均 | 航向中位数 | 航向 RMSE |
-| --- | ---: | ---: | ---: | ---: | ---: |
-| Local ESKF / 局部里程计 | 0.000° | 0.450° | 0.136° | 0.126° | 0.156° |
-| Local Opt / 固定时滞优化 | 0.000° | 0.448° | 0.135° | 0.125° | 0.155° |
-| Global iSAM2 / 全局优化 | 0.000° | 0.868° | 0.271° | 0.241° | 0.324° |
+在 1.400–673.295 s 的 **129,200 个 ESKF／Global 公共时间戳**上，全局优化将 XY RMSE 从 **5.63 降至 4.45 cm**，XY P95 从 **8.81 降至 7.72 cm**，高度 RMSE 从 **1.73 降至 1.39 cm**；航向 RMSE 则从 **0.160° 增至 0.227°**。本次 Global 的 XY RMSE、XY P95 和航向 RMSE 数值低于 V1.5 计划中的 5 cm、8 cm 和 0.3° 仿真参考门限。
 
-末尾 CSV 输出保持 5 ms 采样间隔。CSV、SVG、地图和 ROS 日志保留在本机的 `build/drive/` 运行目录中，该目录由 Git 忽略。以上是仿真指标，不能代表实机精度。运行 `ctest --test-dir build --output-on-failure` 检查代码和底盘运动模型。
+运行中出现 **5 次 IMU 间断**，均完成 ESKF 重新初始化并恢复。控制端观察到 LOST 至局部／全局有效的时间范围分别为 **1.89–7.58 s / 2.85–8.47 s**。状态消息中局部有效占 96.64%，全局有效占 93.11%，包含启动和恢复阶段。Global 最长记录输出间隔为 **2.405 s**。
+
+完整数据与恢复明细见[本次运行报告](docs/drive_20261228.md)、[机器可读评分](docs/drive_20261228.json)和 [V1.5 验收记录](docs/v15.md)。原始 CSV、SVG、地图和 ROS 日志保留在本机 `build/drive/` 运行目录，由 Git 忽略。以上为约 11.2 分钟的仿真结果，不能替代 60 分钟连续运行或实机验收。运行 `ctest --test-dir build --output-on-failure` 检查代码和底盘运动模型。
 
 ## 快速开始
 
@@ -176,7 +302,7 @@ ctest --test-dir build --output-on-failure
 bash tools/drive.sh --root "$PWD/handoff/assets" --map online --fusion eskf
 ```
 
-运行 `bash tools/drive.sh --root "$PWD/handoff/assets" --check-contact` 可在无界面模式下测试围墙附近的刹车和转向。测试从空图起步，使用模拟 G365，不接码盘，全局图采用 Local Opt 位姿。三路输出的平面误差都应在 0.30 m 以内。CSV、SVG 和图快照保存在 `build/drive/`。
+运行 `bash tools/drive.sh --root "$PWD/handoff/assets" --check-contact` 可在无界面模式下测试围墙附近的刹车和转向。测试从空图起步，使用模拟 G365，不接码盘，全局图采用 Local Opt 位姿。三路输出的平面误差都应在 0.30 m 以内。进入退化区时会限速并暂停全局输出，测试会核对状态和驶离后的恢复。CSV、SVG 和图快照保存在 `build/drive/`。
 
 修改仓库中的 FAST-LIO2 源码后，运行 `bash tools/build_frontend.sh` 重新编译前端。室内配置使用 0.15 m 地图体素，拟合平面时第五个邻点最远为 0.30 m。断帧后继续用 IMU 传播，直到降采样点数达到 50 才恢复激光更新。更换场地或接入实机后，需用实测数据复核这两个参数。
 
@@ -190,7 +316,7 @@ ros2 launch rc_lixvo indoor.launch.py save_path:="$PWD/arena.map"
 
 运行 `bash tools/drive.sh --map online` 即默认使用 ESKF 融合和 Local Opt 图输入。需要关闭外置 IMU 融合时使用 `--fusion lio`，脚本会自动选择发布 FAST-LIO2 位姿的 `eskf` 输出路径。
 
-七个开关在启动时独立读取。驾驶脚本使用的 `config/indoor.yaml` 默认全部开启。以下命令从空图起步，使用模拟 G365，不接码盘。ESKF 继续发布 `/lixvo/odom`，Local Opt 继续发布 `/lixvo/local_opt` 并向全局图提供位姿。
+各项参数在启动时读取。驾驶脚本使用的 `config/indoor.yaml` 默认全部开启。以下命令从空图起步，使用模拟 G365，不接码盘。ESKF 继续发布 `/lixvo/odom`，Local Opt 继续发布 `/lixvo/local_opt` 并向全局图提供位姿。
 
 ```bash
 bash tools/drive.sh --map online --fusion eskf --global-odom local_opt \
@@ -203,13 +329,16 @@ bash tools/drive.sh --map online --fusion eskf --global-odom local_opt \
 |---|---|---|
 | `--local-icp-regularization` | `local_icp_regularization` | 仅对在线建图中新生成的局部 ICP 边使用 `D(C + I)D`。`C` 为归一化协方差，`D` 为原有标准差对角阵。保留旋转与平移耦合，限制强方向权重。里程计边和回环边保持原权重。快照直接保存处理后的协方差，重载时不会重复加 `I`。 |
 | `--btc-coarse-registration` | `btc_coarse_registration` | 常规配准没有合格结果时，用横滚和俯仰调平 BTC 角点，由角点对独立估计平移和偏航。保留 SC++ 检索、空间筛选、双向 ICP、航向和运动门限、跨窗口确认与去重。完全盲启动在首次对齐前仍使用原有流程，避免对称场地中缺少航向参考的假回环。legacy 特征不支持此项。 |
+| `--btc-coarse-mapping` / `--btc-coarse-query` | `btc_coarse_mapping` / `btc_coarse_query` | 分别控制新建地图和加载地图的会话。两者默认开启，且都受 `btc_coarse_registration` 总开关控制。 |
+| `--btc-coarse-mapping-agreement-m` | `btc_coarse_mapping_agreement_m` | 新建地图时，若任一确认窗口使用双角点粗配准，室内配置要求两次估计经里程计补偿后平移差小于 0.07 m。加载地图、纯常规配准仍用 0.25 m。 |
+| `--loop-support-scale` / `--loop-direction-scale` | `loop_support_scale` / `loop_direction_scale` | 新回环的角点支持和长基线方向附加方差倍率，范围 0–100，默认均为 1。见[三批调参实验](docs/ablation13/tuning/README.md)。 |
 | `--btc-adaptive-corners` | `btc_adaptive_corners` | 保留达到 `btc_min_occupied` 的原生角点。少于 `min(24, keys)` 时，优先补充经过传感器原点的水平投影角点，再从原有投影面补充弱角点。补充点沿用 `btc_nms_m` 最小间距。 |
 | `--btc-post-icp-inliers` | `btc_post_icp_inliers` | 正反向 ICP 分别收敛后，按最终位姿进行一对一角点匹配。仅双向分布达标时，按较小的内点比例给候选加分。保留先验初值的严格几何检查。 |
 | `--loop-adaptive-covariance` | `loop_adaptive_covariance` | 双向 BTC 内点分布不足时，降低新回环的水平平移和偏航权重。legacy 特征跳过此项。 |
 | `--loop-long-baseline-guard` | `loop_long_baseline_guard` | 水平基线超过 2 m 且偏航与横向位移相关系数绝对值超过 0.90 时，降低垂直于基线的水平平移和偏航权重。 |
-| `--frontend-health` | `frontend_health` | 在 `/lixvo/frontend_health` 发布 `diagnostic_msgs/msg/DiagnosticArray`，每秒 5 次并在跟踪状态改变时即时发布。仅诊断，保持 ESKF、Local Opt 和全局图的更新逻辑。 |
+| `--frontend-health` | `frontend_health` | 在 `/lixvo/frontend_health` 发布 `diagnostic_msgs/msg/DiagnosticArray`，每秒 5 次并在跟踪状态改变时即时发布。该开关只控制详细诊断发布。关闭后 `/lixvo/status` 和健康保护仍运行。 |
 
-驾驶脚本加 `--no-btc-adaptive-corners --no-btc-post-icp-inliers` 可恢复原来的提取和计分方法。ROS 2 launch 同样默认开启这七项、外置 IMU 融合和 Local Opt 图输入。加载旧地图时保留历史角点与三角形索引，新参数用于实时窗口与配准。重建地图后，历史帧与查询帧都能使用补充角点。
+驾驶脚本加 `--no-btc-adaptive-corners --no-btc-post-icp-inliers` 可恢复原来的提取和计分方法。ROS 2 launch 同样默认开启这些算法、外置 IMU 融合和 Local Opt 图输入。加载旧地图时保留历史角点与三角形索引，新参数用于实时窗口与配准。重建地图后，历史帧与查询帧都能使用补充角点。
 
 默认强角点门限为 6 层。自适应模式最多下调 2 层收集候选，最低降至 4 层，用户已设为 4 或更低时保持原值。保留原有的 50 位 BTC 编码、80 个角点和 240 个三角形上限。`key_corners` 和 `key_triangles` 输出本次新增关键帧的统计，非关键帧记为 `-1`。
 
@@ -342,7 +471,7 @@ ros2 launch rc_lixvo indoor.launch.py load_map:="$PWD/arena.map" save_path:="$PW
 
 保存服务返回排队结果，后台线程按一致版本写临时文件并重命名。地图含会话与节点、局部点云、支持帧时间、特征、稳定观测、词典、窗口与匹配配置、因子及优化位姿。导出按各节点优化位姿变换点云，再体素合并。加载时复用文件中的窗口和特征配置，重建检索键和倒排索引。使用 Boost 二进制格式，只加载可信、架构及序列化版本兼容的文件。设备驱动、外参、滤波参数需与录包另行归档。
 
-**启用新特征请新建地图**。默认构建使用 `legacy_features: false`，节点启用 `BTC z50 + Scan Context++`。使用 `-DWITH_RESTRICTED_DESCRIPTORS=OFF` 的 legacy 构建时必须设置 `legacy_features: true`。读取 `LIXVO1-body-r4z16` 旧地图会自动沿用旧提取器，重新保存为 `LIXVO2-body-scBTC` 容器时仍保留旧模式。新旧词典分别标记为 `LIXVO2-BTC-z50`、`LIXVO1-r4z16`，不能混用。切换编码后如需 BoW，请用对应模式的地图重新训练。
+**启用新特征请新建地图**。默认构建使用 `legacy_features: false`，节点启用 `BTC z50 + Scan Context++`。使用 `-DWITH_RESTRICTED_DESCRIPTORS=OFF` 的 legacy 构建时必须设置 `legacy_features: true`。读取 `LIXVO1-body-r4z16` 旧地图会自动沿用旧提取器，重新保存为 `LIXVO3-body-scBTC` 容器时仍保留旧模式。读取 `LIXVO2` 地图时保留旧范围和描述配置。新旧词典分别标记为 `LIXVO2-BTC-z50`、`LIXVO1-r4z16`，不能混用。切换编码后如需 BoW，请用对应模式的地图重新训练。
 
 首次加载旧地图时，局部里程计继续输出。两次独立子图验证通过后，撤销本次运行的临时先验，用跨会话相对位姿因子接入旧图。之后继续优化旧图和新节点。未对齐前不发布全局定位，也不能通过保存服务写出混合地图。旧地图若有漂移，定位会继承所匹配区域的误差。
 
@@ -372,16 +501,17 @@ build/lixvo_node --ros-args --params-file config/indoor.yaml \
 | `/cloud_registered_body` | `sensor_msgs/msg/PointCloud2` | 已去畸变的 `body` 点云，连续小端 FLOAT32 XYZ。不可直接替换成世界系 `/cloud_registered` |
 | `/mg365/imu` | `sensor_msgs/msg/Imu` | 可选，rad/s、m/s²，静止且水平时机体 z 轴比力约 +9.80665 |
 | `/wheel_states` | `sensor_msgs/msg/JointState` | 可选，`velocity` 恰好 3 项，按配置行顺序给原始角速度 rad/s |
-| `/lixvo/odom`、`/lixvo/local_opt`、`/lixvo/global` | `nav_msgs/msg/Odometry` | 分别发布 ESKF 局部位姿、固定时滞 IMU 预积分优化位姿和 GTSAM 全局位姿。`local_opt` 当前只发布优化位姿，其余话题速度字段沿用 ESKF 传播值，协方差字段未填充 |
+| `/lixvo/odom`、`/lixvo/local_opt`、`/lixvo/global` | `nav_msgs/msg/Odometry` | 分别发布 ESKF 局部位姿、固定时滞 IMU 预积分优化位姿和 GTSAM 全局位姿。已填充位姿和速度协方差，纯 LIO 模式将未知速度方差设为 10⁶ |
+| `/lixvo/status` | `diagnostic_msgs/msg/DiagnosticArray` | 约 20 Hz。控制端检查 `local_valid`，地图目标还需 `global_valid`，并监控心跳 |
 | `/tf` | `map → odom → lixvo_body` | `lixvo_body` 与 FAST-LIO2 的 `body` 同一参考点，使用单独名称避免 TF 多父节点 |
 
 `config/indoor.yaml` 按 RC 模型将 `lio_mount_rpy_deg` 设为 `[45.0, 0.0, 90.0]`。依次填写横滚、俯仰、偏航，旋转矩阵为 `Rz Ry Rx`，将 FAST-LIO2 的 IMU 轴向转到车体轴向。假设底盘水平起步，点云和相对位姿都做转换，参考点仍在 IMU。底盘中心另需平移外参。已调平且与车体轴向一致的输入应设为 `[0.0, 0.0, 0.0]`。改变坐标约定后请重新建图。雷达与内置 IMU 间的外参留在前端独立配置。
 
-`imu_to_body` 是行优先的 3×3 旋转矩阵。默认单位阵只适用于轴向一致、参考点重合的情况。当前外层 ESKF 假设局部坐标系 z 轴向上、初速度为零。IMU 安装存在明显杆臂时需先将加速度补偿到机体参考点。ESKF 使用位置、速度、姿态、陀螺和加计偏置共 15 维误差状态，保留约 2 s 历史，按观测时间插入并重放后续 IMU 和观测。超过 100 ms 的 IMU 间断会触发重新初始化。当前噪声是初始估计，需用实测创新和轨迹校准。
+`imu_to_body` 是行优先的 3×3 旋转矩阵。默认单位阵只适用于轴向一致、参考点重合的情况。当前外层 ESKF 假设局部坐标系 z 轴向上、初速度为零。状态原点是外置 IMU，需将内置到外置 IMU 的杆臂填入 `lio_to_external_imu_m`。ESKF 使用位置、速度、姿态、陀螺和加计偏置共 15 维误差状态，保留约 2 s 历史，按观测时间插入并重放后续 IMU 和观测。外置 IMU 时间戳间隔超过 30 ms 或 ROS 时钟下连续 250 ms 未收到样本会触发重新初始化。当前噪声是初始估计，需用实测创新和轨迹校准。
 
-启用外置 IMU 时还会并行发布 `/lixvo/local_opt`。它在约 2 秒固定时滞窗口中联合优化位姿、速度和 IMU 零偏。相邻 FAST-LIO 时刻之间使用外置 IMU 原始样本构造 Combined IMU 预积分因子，FAST-LIO 位姿因子使用 Huber 鲁棒核。旧状态通过线性化因子图的 Schur 补消元，生成保留位姿、速度和零偏完整联合协方差的边缘先验。ESKF 始终通过 `/lixvo/odom` 发布。随项目提供的 YAML、launch 和驾驶脚本默认使用 `global_odom_source=local_opt`，局部 ICP 与全局 GTSAM 图都使用固定时滞优化位姿。直接启动节点且不加载参数文件时仍回退为 `eskf`。驾驶仿真可运行 `bash tools/drive.sh --map online --fusion eskf --global-odom local_opt`，CSV 中仍同时记录 `local`、`local_opt` 和 `global`，可用于比较两种全局图输入。`local_opt` 话题只输出优化位姿，速度和零偏仅保留在优化状态中。预积分噪声仍需根据 M-G365 实测数据校准。
+启用外置 IMU 且 `enable_local_optimizer=true` 时还会并行发布 `/lixvo/local_opt`。它在约 2 秒固定时滞窗口中联合优化位姿、速度和 IMU 零偏。相邻 FAST-LIO 时刻之间使用外置 IMU 原始样本构造 Combined IMU 预积分因子，FAST-LIO 位姿因子使用 Huber 鲁棒核。旧状态通过线性化因子图的 Schur 补消元，生成保留位姿、速度和零偏完整联合协方差的边缘先验。ESKF 始终通过 `/lixvo/odom` 发布。随项目提供的 YAML、launch 和驾驶脚本默认使用 `global_odom_source=local_opt`，局部 ICP 与全局 GTSAM 图都使用固定时滞优化位姿。直接启动节点且不加载参数文件时仍回退为 `eskf`。驾驶仿真可运行 `bash tools/drive.sh --map online --fusion eskf --global-odom local_opt`，CSV 中仍同时记录 `local`、`local_opt` 和 `global`，可用于比较两种全局图输入。`local_opt` 按优化观测时间输出位姿、速度及协方差，失效时不重复发布历史结果。需要低负载模式时同时配置 `enable_local_optimizer:=false global_odom_source:=eskf`。预积分噪声仍需根据 M-G365 实测数据校准。
 
-将来需要三轮码盘时，在 `config/indoor.yaml` 中设置 `use_wheels: true` 并开启外层 IMU。提供 `wheel_radii` 三项半径（米）、`wheel_sigma` 轮缘线速度标准差（m/s）和 `wheel_geometry` 九项行优先数据。测量轮位于机体 `(x,y)`，滚动方向为 `a`，对应行是 `[cos(a), sin(a), x*sin(a)-y*cos(a)]`。三行乘以 `[vx,vy,wz]` 得轮缘速度，允许横移。启动时检查满秩和条件数。只接受已落入 IMU 历史范围的轮速。未提供硬件几何时保持关闭。
+将来需要三轮码盘时，在 `config/indoor.yaml` 中设置 `use_wheels: true` 并开启外层 IMU。提供 `wheel_radii` 三项半径（米）、`wheel_sigma` 轮缘线速度标准差（m/s）和 `wheel_geometry` 九项行优先数据。测量轮位于机体 `(x,y)`，滚动方向为 `a`，对应行是 `[cos(a), sin(a), x*sin(a)-y*cos(a)]`。三行乘以 `[vx,vy,wz]` 得轮缘速度，允许横移。启动时检查满秩和条件数。最多暂存 64 条超前不超过 100 ms 的轮速，等 IMU 覆盖后更新。未提供硬件几何时保持关闭。
 
 ## 窗口与特征的取舍
 
@@ -406,14 +536,14 @@ build/lixvo_node --ros-args --params-file config/indoor.yaml \
 
 ### 检索、特征和后端
 
-- `src/btc_adapter.cpp` 对子图做横滚和俯仰补偿，保留 13 m 内的有限点。调用官方 `BtcDescManager::GenerateBtcDescs` 完成平面提取与合并、投影、二值描述、非极大值抑制和三角形构建。室内默认使用最多 5 个投影平面，分辨率 0.20 m，平面法向距离从 −1 到 4 m 按 0.10 m 编为 50 位，至少 6 个占据层。抑制半径 0.35 m，最多 80 个角点，每点取 10 个其他近邻，边长 0.45 至 7 m，按质量保留最多 240 个三角形。角点转回子图局部坐标。
+- `src/btc_adapter.cpp` 对子图做横滚和俯仰补偿，使用已经过窗口范围过滤与采样的有限点，不再次按子图原点裁剪。调用官方 `BtcDescManager::GenerateBtcDescs` 完成平面提取与合并、投影、二值描述、非极大值抑制和三角形构建。室内默认使用最多 5 个投影平面，分辨率 0.20 m，平面法向距离从 −1 到 4 m 按 0.10 m 编为 50 位，至少 6 个占据层。抑制半径 0.35 m，最多 80 个角点，每点取 10 个其他近邻，边长 0.45 至 7 m，按质量保留最多 240 个三角形。角点转回子图局部坐标。
 - `roi: true` 在官方非极大值抑制后，从至多三倍预算的角点中将最多 75% 的名额优先给 SC++ 极坐标高度变化明显的不同网格，余量按全局角点强度补齐。`roi: false` 关闭这一步。平坦场地可能缺少足够角点。
-- `src/scan_context.cpp` 移植期刊版极坐标 PC 与笛卡尔 CC 描述子。室内配置采用 12 m 范围、0.15 m 体素、12×48 PC 和 24×24 CC。`sc_height_m` 是加到调平后 z 值上的高度，初值 1.9 m，需按实际 `body` 原点离地高度校准。`sc_copies: 3` 生成原点和左右平移 1 m 的 PC，并为 CC 增加反向视图。设为 1 关闭增强，设为 7 加入四个对角视图。
+- `src/scan_context.cpp` 移植期刊版极坐标 PC 与笛卡尔 CC 描述子。小场地默认采用 12 m、12×48 PC 和 24×24 CC。扩距配置采用 25 m 范围、25×48 PC 和 50×50 CC。描述图输入体素为 0.15 m，点云仍受窗口分层体素限制。加载旧地图沿用其原有尺度。`sc_height_m` 是加到调平后 z 值上的高度，初值 1.9 m，需按实际 `body` 原点离地高度校准。`sc_copies: 3` 生成原点和左右平移 1 m 的 PC，并为 CC 增加反向视图。设为 1 关闭增强，设为 7 加入四个对角视图。
 - `src/slam.cpp` 将当前子图的原始视图与历史增强视图比较。PC 和 CC 分开按行均值键精确检索，`sc_count_key: true` 可改用非零数目。每路默认选 10 个不同节点，按列均值估计循环位移，在邻域内按共同非空列的余弦距离精排。`sc_search_ratio: 1.0` 启用全列搜索。合并时取同一节点最佳相似度，叠加可选 BoW 分数，交给几何验证的候选最多 5 个。检索键遍历耗时随历史节点数增长。
 - `src/registration.cpp` 检查边长、六种顶点排列与 Dice 相似度。至少两个三角形达成共识后补充独立角点，要求至少 6 个内点。对最多三组不同位姿执行鲁棒点到平面迭代、重叠、残差与退化检查。利用配准后共视 CC 高度冲突剔除错误解，对支持程度相近的冲突位姿拒绝入图。当过半点落在中位高度上下 12 cm 内时，带外点也要达到重叠率门限。同会话回环会按累计路程限制位姿突变，跨会话初定位允许未知起点。连续一致的错误对称匹配仍可能误通过。
 - `src/slam.cpp` 只用支持帧不重叠的观测提升稳定性，使用同版全局位姿检查三顶点空间重合，优先保留不同区域的代表，上限 5000。三角形和点云保持节点局部坐标。稳定库用于可选 BoW 排序，几何验证使用候选节点的完整限额特征。无词典时仍可运行高度网格检索。用独立训练录包生成地图后，执行 `build/lixvo_map train training.map words.txt`，在新建图的配置中设置 `vocabulary` 为绝对路径。词典冻结后才更新去重词频和倒排表。
 - `src/graph.cpp` 使用 GTSAM iSAM2、Pose3 先验和 BetweenFactor。关键帧门限为 0.45 m、0.35 rad 或至少 3 s 且位移大于 8 cm。同会话排除近期 8 s，要求两次无共享帧的几何确认，回环加入 Huber 核并限频。后端仅使用局部里程计相对运动与验证后的回环。`Slam::removeLoop` 支持撤销不造成会话失去锚点的回环。`map → odom` 由同一节点的全局与局部位姿计算，不回灌滤波器。
-- `src/node.cpp` 在后台处理点云、特征、图和存盘。配对帧队列上限 12，过载时丢最老待处理扫描。日志的 `backend` 仅测量子图形成后的处理耗时。保存会占用后台工作线程。关键帧点云和图仍随运行增长，5000 个特征的限制不约束整图内存。
+- `src/node.cpp` 在后台处理点云、特征、图和存盘。配对帧队列上限 12，过载时丢最老待处理扫描。日志的 `backend` 仅测量子图形成后的处理耗时。图线程复制快照，独立存储线程负责写盘。关键帧点云和图仍随运行增长，5000 个特征的限制不约束整图内存。
 
 ### 验证范围与上游来源
 

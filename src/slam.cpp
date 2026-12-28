@@ -55,6 +55,13 @@ bool near(const Vertices &a, const Vertices &b, double threshold) {
   return true;
 }
 } // namespace
+void SlamOptions::validate() const {
+  if (!(coarseMappingAgreement > 0. && coarseMappingAgreement <= .25))
+    throw std::invalid_argument("btc_coarse_mapping_agreement_m must be in (0, 0.25]");
+  for (double scale : {loopSupportScale, loopDirectionScale})
+    if (!std::isfinite(scale) || scale < 0. || scale > 100.)
+      throw std::invalid_argument("loop covariance scales must be finite and in [0, 100]");
+}
 LoopNoise adjustLoopCovariance(Edge &edge, const Pose &queryOdom, const LoopSupport &support,
                                const Config &cfg, const SlamOptions &options) {
   LoopNoise noise;
@@ -94,6 +101,8 @@ LoopNoise adjustLoopCovariance(Edge &edge, const Pose &queryOdom, const LoopSupp
       noise.supportVariance = 1.;
     }
   }
+  noise.supportVariance *= options.loopSupportScale;
+  noise.directionVariance *= options.loopDirectionScale;
   if (noise.supportVariance > 0 || noise.directionVariance > 0) {
     const Mat vertical = up * up.transpose();
     // Positive semidefinite additions keep existing cross terms and leave
@@ -143,6 +152,9 @@ void MappingProgress::observe(const Snapshot &map, const Pose &predicted,
 }
 Slam::Slam(Config c, Vocabulary v, WindowConfig w, bool onlineMapping, SlamOptions runtime)
     : options(runtime) {
+  options.validate();
+  w.range.validate(w.voxel);
+  c.sparsePlaneSupport = w.range.layered;
   validate(c);
   if (onlineMapping)
     progress.emplace();
@@ -153,6 +165,7 @@ Slam::Slam(Config c, Vocabulary v, WindowConfig w, bool onlineMapping, SlamOptio
 }
 Slam::Slam(Snapshot old, Relocalization prior, SlamOptions runtime)
     : data(std::move(old)), relocation(prior), options(runtime) {
+  options.validate();
   validate(data.config);
   if (!std::isfinite(prior.radius) || prior.radius <= 0 ||
       !(prior.yawTolerance > 0 && prior.yawTolerance <= M_PI) ||
@@ -353,8 +366,11 @@ void Slam::prune() {
         tracks.push_back(std::move(keep[i]));
   reindex();
 }
-bool Slam::process(Submap s) {
+bool Slam::process(Submap s, WindowAudit *audit) {
+  if (audit)
+    *audit = {};
   coarse = {};
+  retrieval = {};
   confirmedSupport = {};
   confirmedNoise = {};
   if (s.frames.empty() || s.cloud.size() < 60)
@@ -366,7 +382,15 @@ bool Slam::process(Submap s) {
   if (lastWindow && s.end <= *lastWindow)
     return false;
   lastWindow = s.end;
-  Features f = extract(s, cfg);
+  Features f = extract(s, cfg, audit ? &audit->strong : nullptr);
+  if (audit) {
+    audit->corners = f.keys;
+    // t=0 rules out live nodes. Probe the same prior at every window, even
+    // when normal tracking would skip retrieval or use a position prior.
+    if (first && !f.triangles.empty())
+      for (auto [score, i] : retrieve(f, 0, {}, false))
+        audit->blindRanking.push_back(nodes[i].map.end);
+  }
   Pose d = Pose::Identity();
   bool key = true;
   if (j > first) {
@@ -381,7 +405,7 @@ bool Slam::process(Submap s) {
   // but must not repeatedly create zero-baseline loop factors.
   if (pending && s.end - pending->t > 4 * second)
     pending.reset();
-  const bool allowCoarse = options.btcCoarseRegistration && !cfg.legacy && f.keys.size() >= 2;
+  const bool allowCoarse = options.coarseEnabled(first != 0) && !cfg.legacy && f.keys.size() >= 2;
   if (cfg.loops && (!f.triangles.empty() || allowCoarse) && (key || pending || !localized)) {
     bool recent = false;
     for (auto it = edges.rbegin(); it != edges.rend(); ++it)
@@ -403,7 +427,14 @@ bool Slam::process(Submap s) {
     auto yaw = [](const Pose &p) { return std::atan2(p(1, 0), p(0, 0)); };
     std::set<int> disputed;
     auto search = [&](bool recovery) {
-      for (auto [score, i] : retrieve(f, s.frames.front(), prediction, recovery)) {
+      const auto ranking = retrieve(f, s.frames.front(), prediction, recovery);
+      if (!recovery) {
+        retrieval.searched = true;
+        for (auto [score, i] : ranking)
+          if (retrieval.ranked.size() < 5 && nodes[i].session != session)
+            retrieval.ranked.push_back(nodes[i].map.end);
+      }
+      for (auto [score, i] : ranking) {
         auto &old = nodes[i];
         std::optional<Pose> initial;
         if (recovery) {
@@ -417,8 +448,10 @@ bool Slam::process(Submap s) {
         } else if (prediction && (old.session != session || progress))
           initial = old.global.inverse() * *prediction;
         auto forward = verifyCandidates(old.features, old.map.cloud, f, s.cloud, cfg, initial, recovery);
-        if (forward.empty())
+        if (forward.empty()) {
+          ++retrieval.forwardRejected;
           continue;
+        }
         auto reverse = verifyCandidates(f, s.cloud, old.features, old.map.cloud, cfg,
                                         initial ? std::optional<Pose>(initial->inverse())
                                                 : std::optional<Pose>{}, recovery);
@@ -426,6 +459,7 @@ bool Slam::process(Submap s) {
           Match match;
           LoopSupport support;
           double score;
+          Pose reversePose;
         };
         std::vector<ReciprocalMatch> reciprocal;
         for (const auto &candidate : forward)
@@ -445,21 +479,38 @@ bool Slam::process(Submap s) {
                                 candidate.inliers, backward.inliers,
                                 candidate.distributed && backward.distributed};
             reciprocal.push_back(
-                {candidate, support, std::sqrt(forwardScore * reverseScore) * consistency});
+                {candidate, support, std::sqrt(forwardScore * reverseScore) * consistency, backward.z});
           }
         std::sort(reciprocal.begin(), reciprocal.end(),
                   [](const auto &l, const auto &r) { return l.score > r.score; });
-        if (reciprocal.empty())
+        if (reciprocal.empty()) {
+          ++retrieval.reciprocalRejected;
           continue;
+        }
         const auto &best = reciprocal.front();
+        if (audit) {
+          auto evidence = best.support;
+          // Observe the post-fit support even in the disabled arm. Keep it out
+          // of the selector, gating, and covariance calculation in that arm.
+          if (!cfg.btcPostIcpInliers) {
+            const auto a = btcCornerSupport(old.features, f, best.match.z, cfg.minDice);
+            const auto b = btcCornerSupport(f, old.features, best.reversePose, cfg.minDice);
+            evidence.forward = a.count;
+            evidence.reverse = b.count;
+            evidence.distributed = a.distributed && b.distributed;
+          }
+          audit->candidates.push_back({i, recovery, best.match.overlap, evidence});
+        }
         if (std::any_of(reciprocal.begin() + 1, reciprocal.end(), [&](const auto &other) {
               Pose delta = best.match.z.inverse() * other.match.z;
               return other.score > .97 * best.score &&
                      (delta.translation().norm() > .10 || angle(delta) > .03);
             })) {
+          ++retrieval.ambiguous;
           disputed.insert(i);
           continue;
         }
+        ++retrieval.gated;
         const auto &m = best.match;
         Pose estimate = old.global * m.z;
         // A symmetric scene can support a consistent 180-degree false match.
@@ -492,6 +543,7 @@ bool Slam::process(Submap s) {
           if ((estimate.translation() - prediction->translation()).head<2>().norm() > relocation.radius)
             continue;
         }
+        --retrieval.gated;
         double weight = std::max(1, m.inliers);
         if (recount) {
           // A denser window has more chances to match. Use the lower of the
@@ -529,12 +581,23 @@ bool Slam::process(Submap s) {
         coarse.proposed = accepted.has_value() && !ambiguous;
       }
     }
+    if (ambiguous)
+      ++retrieval.ambiguous;
     if (accepted && !ambiguous) {
       if (pending) {
         Pose error = (pending->correction * s.odom).inverse() * proposal;
-        if (angle(error) < .10 && error.translation().norm() < .25) {
+        // The first proposal may be the only one that used corner-pair
+        // recovery. Check both windows before accepting the second measurement.
+        const bool coarsePair = pending->fromCoarse || coarse.proposed;
+        const double limit = first == 0 && coarsePair ? options.coarseMappingAgreement : .25;
+        if (audit) {
+          audit->agreement = error.translation().norm();
+          if (prediction)
+            audit->innovation = (prediction->inverse() * proposal).translation().norm();
+        }
+        if (angle(error) < .10 && error.translation().norm() < limit) {
           loop = accepted;
-          coarseEvidence = pending->fromCoarse || coarse.proposed;
+          coarseEvidence = coarsePair;
           pending.reset();
           key = true;
         }
@@ -543,6 +606,7 @@ bool Slam::process(Submap s) {
         pending = Pending{s.end, proposal * s.odom.inverse(), coarse.proposed};
     }
   }
+  retrieval.pending = pending.has_value();
   // Consecutive windows overlap heavily. A confirmed revisit to the same
   // target from almost the same current pose is the same geometric evidence,
   // so keep only the first factor during this short correlation interval.
@@ -596,6 +660,8 @@ bool Slam::process(Submap s) {
         if (change.translation().norm() < .04 && angle(change) < .02) {
           // Store C + I once. Graph scales it as D(C + I)D, preserving the
           // off-diagonal coupling on rebuild and when the snapshot is loaded.
+          if (audit)
+            audit->rawCovariance = m->covariance;
           if (options.localIcpRegularization)
             m->covariance.diagonal().array() += 1.;
           edges.push_back({i, j, m->z, .20, .20, false, true, m->covariance});
@@ -621,6 +687,8 @@ bool Slam::process(Submap s) {
       localized = true;
       rebuild = true;
     }
+    if (audit)
+      audit->rawCovariance = loop->covariance;
     confirmedNoise = adjustLoopCovariance(*loop, nodes.back().map.odom, selectedSupport, cfg, options);
     edges.push_back(*loop);
     confirmedSupport = selectedSupport;

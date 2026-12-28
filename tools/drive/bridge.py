@@ -15,6 +15,7 @@ from rclpy.executors import ExternalShutdownException
 from rclpy.qos import QoSProfile, DurabilityPolicy
 from livox_ros_driver2.msg import CustomMsg, CustomPoint
 from geometry_msgs.msg import Point
+from diagnostic_msgs.msg import DiagnosticArray
 from nav_msgs.msg import Odometry
 from sensor_msgs.msg import Imu, JointState, PointCloud2
 from sensor_msgs_py.point_cloud2 import create_cloud_xyz32, read_points_numpy
@@ -115,10 +116,11 @@ def main():
     out = csv.writer(csv_file)
     out.writerow(['t_s','source','field_x','field_y','yaw_rad','truth_x','truth_y','truth_yaw_rad','xy_m','yaw_deg',
                   'field_z','truth_z','z_error_m','nose_deg','truth_nose_deg','roll_deg','truth_roll_deg',
-                  'vx_m_s','vy_m_s','vz_m_s','wz_rad_s'])
+                  'vx_m_s','vy_m_s','vz_m_s','wz_rad_s','sample_ns','control_received_ns'])
     last_display = [-1., -1., -1., -1.]
 
     def on_pose(m, idx):
+        arrival = node.get_clock().now().nanoseconds
         if first is None:
             return
         p, q = m.pose.pose.position, m.pose.pose.orientation
@@ -144,7 +146,7 @@ def main():
         motion = [v.x, v.y, v.z, m.twist.twist.angular.z] if external else ['']*4
         source = {1: 'local', 2: 'global', 3: 'local_opt'}[idx]
         out.writerow([t, source, x, y, yaw, gt[0], gt[1], gt[3], error, dyaw,
-                      z, gt[2], z-gt[2], degrees(nose), degrees(gt[4]), degrees(roll), degrees(gt[5]), *motion])
+                      z, gt[2], z-gt[2], degrees(nose), degrees(gt[4]), degrees(roll), degrees(gt[5]), *motion, stamp_ns, arrival])
         # Keep full-rate telemetry but avoid feeding 400 display updates per second to the GUI.
         if external and t-last_display[idx] < .049:
             return
@@ -152,6 +154,22 @@ def main():
         paths[idx].append((x, y, z, yaw, nose, roll))
         print('POSE', idx, f'{t:.3f} {error:.4f} {dyaw:.2f} {z-gt[2]:.4f} {degrees(nose):.2f}', flush=True)
 
+    status_file = Path(sys.argv[2]).with_suffix('.status.csv').open('w', newline='', buffering=1)
+    status_out = csv.writer(status_file)
+    status_out.writerow(['sample_ns', 'control_received_ns', 'state', 'reason', 'local_valid',
+                         'global_valid', 'motion_scale', 'active_odom_source'])
+
+    def on_status(msg):
+        for entry in msg.status:
+            if entry.name == 'lixvo/localization':
+                fields = {kv.key: kv.value for kv in entry.values}
+                status_out.writerow([fields['local_sample_ns'], node.get_clock().now().nanoseconds,
+                                     entry.message, fields['reason'], fields['local_valid'],
+                                     fields['global_valid'], fields['motion_scale'], fields['active_odom_source']])
+                print('STATUS', entry.message, fields['local_valid'], fields['global_valid'],
+                      fields['motion_scale'], time.monotonic(), flush=True)
+
+    node.create_subscription(DiagnosticArray, '/lixvo/status', on_status, 1)
     node.create_subscription(Odometry, '/lixvo/odom', lambda m: on_pose(m, 1), 200)
     node.create_subscription(Odometry, '/lixvo/global', lambda m: on_pose(m, 2), 200)
     node.create_subscription(Odometry, '/lixvo/local_opt', lambda m: on_pose(m, 3), 200)
@@ -211,6 +229,7 @@ def main():
                                          np.ascontiguousarray(hits[:,4:])))
         publish_paths(traces, paths, now)
         frame += 1
+    status_file.close()
     csv_file.close()
     node.destroy_node()
     rclpy.shutdown()

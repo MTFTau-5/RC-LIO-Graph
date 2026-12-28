@@ -94,6 +94,10 @@ def trial(directory, imu):
 if __name__ == '__main__':
     with tempfile.TemporaryDirectory() as directory:
         os.environ['ROS_LOG_DIR'] = directory
+        invalid = subprocess.run([sys.argv[1], '--ros-args', '-p', 'use_external_imu:=true',
+                                  '-p', 'enable_local_optimizer:=false', '-p', 'global_odom_source:=local_opt'],
+                                 text=True, capture_output=True, timeout=8)
+        assert invalid.returncode == 1 and 'requires enable_local_optimizer=true' in invalid.stderr
         rclpy.init()
         try:
             trial(directory, False)

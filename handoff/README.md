@@ -1,6 +1,6 @@
 # RC_lixvo 工作交接
 
-更新于 2026-12-22。本文档对应当前 `main` 工作区。项目的完整实现说明、数据接口、参数选择和上游来源见根目录 [README.md](../README.md)、[README (2).md](../README%20%282%29.md) 和 [THIRD_PARTY.md](../THIRD_PARTY.md)。
+更新于 2026-12-28。本文档对应当前 `main` 工作区。项目的完整实现说明、数据接口、参数选择和上游来源见根目录 [README.md](../README.md)、[README (2).md](../README%20%282%29.md) 和 [THIRD_PARTY.md](../THIRD_PARTY.md)。
 
 ## 当前可运行架构
 
@@ -27,7 +27,7 @@ MID-360 点云 + 雷达内置 IMU
 
 全局图优化使用 GTSAM iSAM2。图内是 Pose3 先验、相邻关键帧位姿约束和经过验证的回环约束，目前不含 IMU 预积分因子、速度变量或 IMU bias 变量。外层 ESKF 是可选的局部状态估计器，当前键盘测试使用模拟 M-G365 IMU、融合 FAST-LIO2 位姿，不使用码盘。FAST-LIO2 自己也使用 MID-360 内置 IMU。
 
-外置 IMU 启用时，`/lixvo/local_opt` 并行输出约 2 秒窗口的位姿、速度和零偏联合估计。相邻 FAST-LIO 时刻之间直接预积分外置 IMU 原始样本，FAST-LIO 位姿使用 Huber 鲁棒因子。固定时滞到期后，通过线性化因子图的 Schur 补消元旧状态，把保留位姿、速度和零偏的联合信息作为边缘先验继续优化。原 ESKF 轨迹仍发布在 `/lixvo/odom`。参数 `global_odom_source` 默认为 `eskf`，设为 `local_opt` 后局部 ICP 和 GTSAM 全局图都会使用 Local Opt 位姿。驾驶仿真可通过 `--global-odom local_opt` 切换，并保留 CSV 中的 ESKF、Local Opt 和全局轨迹用于对比。IMU 噪声参数目前沿用初始估值，需依据 M-G365 实测数据校准。
+外置 IMU 启用时，`/lixvo/local_opt` 并行输出约 2 秒窗口的位姿、速度和零偏联合估计。相邻 FAST-LIO 时刻之间直接预积分外置 IMU 原始样本，FAST-LIO 位姿使用 Huber 鲁棒因子。固定时滞到期后，通过线性化因子图的 Schur 补消元旧状态，把保留位姿、速度和零偏的联合信息作为边缘先验继续优化。原 ESKF 轨迹仍发布在 `/lixvo/odom`。参数 `global_odom_source` 默认为 `local_opt`，局部 ICP 和 GTSAM 全局图都会使用 Local Opt 位姿；设为 `eskf` 可切换回 ESKF 输入。驾驶仿真可通过 `--global-odom local_opt` 切换，并保留 CSV 中的 ESKF、Local Opt 和全局轨迹用于对比。IMU 噪声参数目前沿用初始估值，需依据 M-G365 实测数据校准。
 
 回环配准会分别优化 BTC 对应和里程计初值，并双向配准。只有正反向结果在平移与旋转上闭合且候选解不冲突时才加入因子。
 
@@ -105,21 +105,21 @@ rg 'LOOP_SUCCESS|saved|Local odom' build/drive/<时间戳>/session.log
 python3 -c "import csv, collections; p='build/drive/<时间戳>/run_01_east.csv'; c=collections.Counter(r['source'] for r in csv.DictReader(open(p))); print(c)"
 ```
 
-## 最近一次空图 ESKF 驾驶
+## 最近一次长时间空图驾驶
 
-最近会话为 `build/drive/20261222_203924_477435/`，模式为 `map=online`、`fusion=eskf`、`global_odom=local_opt`，未使用码盘。驾驶时长 185.895 s，记录里程 183.22 m。完整快照含 374 个节点、642 个因子和 27 条成功回环记录，同时保存了稳定地图快照。
+2026-12-28 的会话为 `build/drive/20261228_200824_724558/`，模式为 `map=online`、`fusion=eskf`、`global_odom=local_opt`，未使用码盘。最终遥测时间 **673.295 s**，记录里程 **893.39 m**。完整快照含 **1,657 个节点、2,654 个因子和 159 条成功回环**，同时保存了稳定地图快照。后端窗口耗时中位数 / P95 / 最大值为 **9.07 / 66.23 / 136.96 ms**。
 
-按 CSV 全部有效样本计算相对 MuJoCo 真值的误差，最小、最大、平均和中位数均使用绝对误差。
+按 CSV 全部有效样本计算相对 MuJoCo 真值的误差。Local Opt 按约 10 Hz 的 LIO 测量时刻输出，ESKF 和 Global 的记录中位周期为 5 ms。
 
-| 输出 | 平面最小 / 最大 | 平面平均 / 中位数 | 平面 RMSE | 高度平均 / 中位数 | 航向平均 / 中位数 |
-| --- | ---: | ---: | ---: | ---: | ---: |
-| Local ESKF | 0.23 / 11.63 cm | 5.38 / 5.13 cm | 5.87 cm | 1.84 / 1.32 cm | 0.136 / 0.126° |
-| Local Opt | 0.26 / 11.63 cm | 5.38 / 5.13 cm | 5.87 cm | 1.84 / 1.32 cm | 0.135 / 0.125° |
-| Global iSAM2 | 0.06 / 12.88 cm | 4.97 / 4.58 cm | 5.49 cm | 3.03 / 2.34 cm | 0.271 / 0.241° |
+| 输出 | 样本数 | XY 平均 / 中位数 | XY RMSE / P95 | XY 最大 | 高度 RMSE | 航向 RMSE |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Local ESKF | 134,020 | 5.14 / 5.10 cm | 5.64 / 8.85 cm | 14.73 cm | 1.73 cm | **0.161°** |
+| Local Opt | 6,694 | 5.05 / 5.01 cm | 5.53 / 8.63 cm | 14.56 cm | 1.72 cm | **0.160°** |
+| Global iSAM2 | 129,200 | **3.94 / 3.72 cm** | **4.45 / 7.72 cm** | 14.52 cm | **1.39 cm** | 0.227° |
 
-平面最大误差分别为 11.63 cm、11.63 cm 和 12.88 cm。高度最大误差分别为 6.12 cm、6.12 cm 和 10.46 cm。偏航最大误差分别为 0.450°、0.448° 和 0.868°。CSV 末尾输出间隔仍为 5 ms。
+本次发生 5 次 IMU 间断，均重新初始化并恢复。控制端从 LOST 到局部／全局有效为 **1.89–7.58 / 2.85–8.47 s**，Global 最长输出间隔为 2.405 s。公共时间戳比较、逐次恢复和复算命令见[完整运行报告](../docs/drive_20261228.md)、[评分 JSON](../docs/drive_20261228.json)及[误差与恢复图](../docs/drive_20261228.png)。
 
-原始 `run_01_east.csv`、`run_01_east.svg`、两份地图快照和 `session.log` 位于该会话目录。它们是本机运行数据，由 Git 忽略。这里的指标来自仿真，不构成实机精度结论。
+原始 `run_01_east.csv`、`run_01_east.svg`、两份地图快照和 `session.log` 位于该会话目录，由 Git 忽略。这里的指标来自约 11.2 分钟的仿真，不构成实机精度或 60 分钟连续运行结论。
 
 ## 实机接口提示
 

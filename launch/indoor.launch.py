@@ -11,15 +11,22 @@ from launch_ros.substitutions import FindPackageShare
 def generate_launch_description():
     config = FindPackageShare('rc_lixvo')
     use_sim = ParameterValue(LaunchConfiguration('use_sim_time'), value_type=bool)
-    switches = {'local_icp_regularization': 'true', 'btc_coarse_registration': 'true',
+    switches = {'enable_local_optimizer': LaunchConfiguration('external_imu'),
+                'local_icp_regularization': 'true', 'btc_coarse_registration': 'true',
+                'btc_coarse_mapping': 'true', 'btc_coarse_query': 'true',
                 'frontend_health': 'true', 'btc_adaptive_corners': 'true',
                 'loop_adaptive_covariance': 'true', 'loop_long_baseline_guard': 'true',
                 'btc_post_icp_inliers': 'true'}
+    tuning = {'loop_support_scale': '1.0', 'loop_direction_scale': '1.0',
+              'btc_coarse_mapping_agreement_m': '0.07'}
     return LaunchDescription([
-        *(DeclareLaunchArgument(name, default_value=value) for name, value in switches.items()),
-        DeclareLaunchArgument('frontend', default_value='true'),
-        DeclareLaunchArgument('use_sim_time', default_value='false'),
         DeclareLaunchArgument('external_imu', default_value='true'),
+        *(DeclareLaunchArgument(name, default_value=value) for name, value in switches.items()),
+        *(DeclareLaunchArgument(name, default_value=value) for name, value in tuning.items()),
+        DeclareLaunchArgument('frontend', default_value='true'),
+        DeclareLaunchArgument('range_profile', default_value='indoor.yaml',
+                             description='indoor.yaml, range_legacy.yaml, range20.yaml or range25.yaml'),
+        DeclareLaunchArgument('use_sim_time', default_value='false'),
         DeclareLaunchArgument('global_odom_source', default_value='local_opt'),
         DeclareLaunchArgument('load_map', default_value=''),
         DeclareLaunchArgument('stable_map_path', default_value=''),
@@ -30,9 +37,12 @@ def generate_launch_description():
                          {'use_sim_time': use_sim}]),
         Node(package='rc_lixvo', executable='lixvo_node', output='screen',
              parameters=[PathJoinSubstitution([config, 'config', 'indoor.yaml']),
+                         PathJoinSubstitution([config, 'config', LaunchConfiguration('range_profile')]),
                          {'use_sim_time': use_sim,
                           **{name: ParameterValue(LaunchConfiguration(name), value_type=bool)
                              for name in switches},
+                          **{name: ParameterValue(LaunchConfiguration(name), value_type=float)
+                             for name in tuning},
                           'use_external_imu': ParameterValue(LaunchConfiguration('external_imu'), value_type=bool),
                           'global_odom_source': ParameterValue(LaunchConfiguration('global_odom_source'),
                                                                value_type=str),
